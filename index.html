@@ -243,14 +243,35 @@ let slotMatchScreenFlash = 0;    // 当選時の画面フラッシュ
 let kakuhenActive = false;       // 確率変動タイム中
 let frameCount = 0;
 
-// 当選時の粒子エフェクト
+// 当選時の粒子エフェクト (花火)
 const slotParticles = [];
-function spawnSlotParticles(num) {
-  const palette = (num === 7)
-    ? ["#ffd166", "#ff5577", "#fff4b0", "#ffffff", "#ff9933"]
+function paletteForMatch(num) {
+  return (num === 7)
+    ? ["#ffd166", "#ff5577", "#fff4b0", "#ffffff", "#ff9933", "#ff7755"]
     : (num % 2 === 1)
-      ? ["#ff5577", "#ffd166", "#fff", "#ffaa55"]      // 奇数 = 確変色
-      : ["#42e2f5", "#7cffb2", "#fff4b0", "#fff"];      // 偶数 = クール色
+      ? ["#ff5577", "#ffd166", "#fff", "#ffaa55", "#ff88aa"]   // 奇数 = 確変色
+      : ["#42e2f5", "#7cffb2", "#fff4b0", "#fff", "#88ddff"];   // 偶数 = クール色
+}
+// 1発の花火を任意位置で打ち上げる (中心から放射状に粒子を撒く)
+function spawnFireworkBurst(cx, cy, num, intensity) {
+  const palette = paletteForMatch(num);
+  const count = Math.round((num === 7 ? 70 : 40) * (intensity || 1));
+  for (let i = 0; i < count; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    const sp = 2.5 + Math.random() * 7;
+    slotParticles.push({
+      x: cx, y: cy,
+      vx: Math.cos(ang) * sp,
+      vy: Math.sin(ang) * sp,
+      life: 50 + (Math.random() * 50 | 0),
+      color: palette[(Math.random() * palette.length) | 0],
+      size: 1.2 + Math.random() * 2.6,
+      sparkle: Math.random() < 0.35,
+    });
+  }
+}
+function spawnSlotParticles(num) {
+  const palette = paletteForMatch(num);
   const cx = SLOT_X + SLOT_TOTAL_W / 2;
   const cy = SLOT_Y + SLOT_REEL_H / 2;
   const count = (num === 7) ? 90 : 60;
@@ -289,6 +310,18 @@ function drawSlotParticles() {
     ctx.beginPath();
     ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
     ctx.fill();
+    // sparkle = ランダムにキラっと光る粒 (花火の閃光)
+    if (p.sparkle && (frameCount + (p.x | 0) + (p.y | 0)) % 4 === 0) {
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 0.8;
+      const len = p.size * 3;
+      ctx.beginPath();
+      ctx.moveTo(p.x - len, p.y);
+      ctx.lineTo(p.x + len, p.y);
+      ctx.moveTo(p.x, p.y - len);
+      ctx.lineTo(p.x, p.y + len);
+      ctx.stroke();
+    }
   }
   ctx.restore();
 }
@@ -335,14 +368,88 @@ function playSlotTick(reelIdx) {
 function playSlotStop(reelIdx) {
   playBeep(440 - reelIdx * 60, 0.10, 0.15, "triangle");
 }
-function playJackpot(big) {
+// 通常ジャックポット (任意の3揃い、7以外)
+function playJackpotNormal() {
   if (!audioReady) return;
-  const notes = big
-    ? [523, 659, 784, 1047, 1319, 1568, 2093, 2637]   // 7 揃い: 長いファンファーレ
-    : [523, 659, 784, 1047, 1319];                     // 通常: C-E-G-C-E
+  const notes = [523, 659, 784, 1047, 1319];
   notes.forEach((f, i) => {
     setTimeout(() => playBeep(f, 0.18, 0.20, "triangle"), i * 80);
   });
+}
+// 1音だけ鳴らす (周波数, 持続秒, 音量, 波形, ディレイms)
+function playNoteAfter(freq, dur, vol, type, delayMs) {
+  setTimeout(() => playBeep(freq, dur, vol, type), delayMs);
+}
+// 任意位置で持続する複数の振動子による和音 (ビブラート可)
+function playChordAt(t0, freqs, dur, vol, type, vibratoHz) {
+  if (!audioCtx) return;
+  freqs.forEach(f => {
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f, t0);
+    if (vibratoHz) {
+      const lfo  = audioCtx.createOscillator();
+      const lfoG = audioCtx.createGain();
+      lfo.type = "sine";
+      lfo.frequency.setValueAtTime(vibratoHz, t0);
+      lfoG.gain.setValueAtTime(f * 0.012, t0);
+      lfo.connect(lfoG); lfoG.connect(o.frequency);
+      lfo.start(t0); lfo.stop(t0 + dur + 0.05);
+    }
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol, t0 + 0.02);
+    g.gain.linearRampToValueAtTime(vol * 0.7, t0 + dur * 0.6);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  });
+}
+// 7揃い専用の豪華ファンファーレ (約4秒)
+function playJackpotBig() {
+  if (!audioReady || !audioCtx) return;
+  const t0 = audioCtx.currentTime;
+  // ステージ1: 衝撃のスティンガー和音 (Cメジャーの広いボイシング)
+  playChordAt(t0, [131, 196, 262, 392, 523, 784], 0.55, 0.16, "triangle");
+  // 補強の sawtooth ベース
+  playChordAt(t0 + 0.02, [65, 98], 0.55, 0.10, "sawtooth");
+
+  // ステージ2: 急速アルペジオ (上昇)
+  const arp = [523, 659, 784, 1047, 1319, 1568, 2093, 2637, 3136, 2637, 2093, 2637];
+  arp.forEach((f, i) => {
+    playNoteAfter(f, 0.13, 0.22, "triangle", 600 + i * 75);
+  });
+
+  // ステージ3: メロディ (高音上昇) + ベース C-G-C
+  setTimeout(() => {
+    if (!audioCtx) return;
+    const tt = audioCtx.currentTime;
+    // メロディ: C-E-G-C ゆっくり
+    [1047, 1319, 1568, 2093].forEach((f, i) => {
+      playNoteAfter(f, 0.32, 0.20, "triangle", i * 200);
+    });
+    // ベース: 重厚な sawtooth
+    [131, 196, 262].forEach((f, i) => {
+      playNoteAfter(f, 0.45, 0.14, "sawtooth", i * 250);
+    });
+  }, 1620);
+
+  // ステージ4: 決め技 — 持続するビブラート和音 (Cメジャー、長め)
+  setTimeout(() => {
+    if (!audioCtx) return;
+    const tt = audioCtx.currentTime;
+    playChordAt(tt, [523, 659, 784, 1047, 1319], 1.4, 0.13, "triangle", 6.5);
+    // ベースもう一発
+    playChordAt(tt + 0.02, [131, 196], 1.4, 0.10, "sawtooth");
+    // 上で「キラキラ」のシンバル感
+    [3136, 3520, 3951].forEach((f, i) => {
+      playNoteAfter(f, 0.18, 0.12, "sine", 200 + i * 90);
+    });
+  }, 2700);
+}
+function playJackpot(big) {
+  if (big) playJackpotBig();
+  else     playJackpotNormal();
 }
 function playReach() {
   if (!audioReady || !audioCtx) return;
@@ -1230,6 +1337,21 @@ function updateSlots() {
     }
   } else if (slotState === "matched") {
     slotMatchTimer--;
+    // マッチ中は花火を時々打ち上げ。7揃いの方が頻度・規模ともに大きい。
+    const isSeven = slotMatchValue === 7;
+    const interval = isSeven ? 14 : 26;
+    if (slotMatchTimer > 10 && slotMatchTimer % interval === 0) {
+      // 上半分のあちこちでランダムに花火を打ち上げ
+      const fx = LEFT_LANE_X + 30 + Math.random() * (PLUNGER_X - LEFT_LANE_X - 60);
+      const fy = TOP_CY - 40 + Math.random() * 200;
+      spawnFireworkBurst(fx, fy, slotMatchValue, isSeven ? 1.0 : 0.7);
+      // 7揃いは2個同時に打ち上げ
+      if (isSeven) {
+        const fx2 = LEFT_LANE_X + 30 + Math.random() * (PLUNGER_X - LEFT_LANE_X - 60);
+        const fy2 = TOP_CY - 40 + Math.random() * 200;
+        spawnFireworkBurst(fx2, fy2, slotMatchValue, 0.85);
+      }
+    }
     if (slotMatchTimer <= 0) {
       slotState = "idle";
       slotReachActive = false;
@@ -1903,59 +2025,102 @@ function drawRareChar() {
   const r = rareChar;
   const t = frameCount;
   // 出現時の拡大アニメ
-  const spawnScale = r.spawnAnim > 0
-    ? 0.4 + 0.6 * (1 - r.spawnAnim / 24)
-    : 1.0;
+  const spawnScale = r.spawnAnim > 0 ? 0.4 + 0.6 * (1 - r.spawnAnim / 24) : 1.0;
   // 残り時間でフェード + 鼓動
   const lifeFrac = r.life / r.maxLife;
   const fade = lifeFrac < 0.2 ? Math.max(0.25, lifeFrac / 0.2) : 1.0;
-  const heartbeat = 1 + 0.08 * Math.sin(t * 0.25);
+  const heartbeat = 1 + 0.06 * Math.sin(t * 0.20);
   const scale = spawnScale * heartbeat;
   const baseR = RARE_RADIUS;
+  const rr = baseR * scale;
 
   ctx.save();
   ctx.globalAlpha = fade;
-  // 影
-  ctx.fillStyle = "rgba(0,0,0,0.5)";
+
+  // 影 (星型の代わりに楕円で軽く)
+  ctx.fillStyle = "rgba(0,0,0,0.45)";
   ctx.beginPath();
-  ctx.arc(r.x + 2, r.y + 4, baseR * scale, 0, Math.PI * 2);
+  ctx.ellipse(r.x + 2, r.y + rr * 0.85, rr * 0.85, rr * 0.25, 0, 0, Math.PI * 2);
   ctx.fill();
-  // 外周の回転スパイク
-  ctx.strokeStyle = "#fff";
-  ctx.shadowColor = r.color;
-  ctx.shadowBlur = 16;
-  ctx.lineWidth = 2;
-  for (let i = 0; i < 8; i++) {
-    const ang = (i / 8) * Math.PI * 2 + t * 0.05;
-    const r1 = (baseR - 2) * scale;
-    const r2 = (baseR + 8) * scale;
+
+  // 周囲を浮遊するキラキラスパークル
+  for (let i = 0; i < 7; i++) {
+    const sang = (i / 7) * Math.PI * 2 + t * 0.018;
+    const orbit = rr + 12 + Math.sin(t * 0.07 + i * 1.3) * 7;
+    const sx = r.x + Math.cos(sang) * orbit;
+    const sy = r.y + Math.sin(sang) * orbit * 0.85;
+    const twinkle = 0.5 + 0.5 * Math.sin(t * 0.18 + i * 0.9);
+    if (twinkle < 0.25) continue;   // 点滅
+    const ssize = (1.0 + twinkle * 1.4);
+    const hue = (t * 3 + i * 51) % 360;
+    ctx.fillStyle = `hsl(${hue}, 100%, 75%)`;
+    ctx.shadowColor = `hsl(${hue}, 100%, 70%)`;
+    ctx.shadowBlur = 8;
+    // 4方向ライン (キラっと)
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(r.x + Math.cos(ang) * r1, r.y + Math.sin(ang) * r1);
-    ctx.lineTo(r.x + Math.cos(ang) * r2, r.y + Math.sin(ang) * r2);
+    ctx.moveTo(sx - ssize * 2.5, sy); ctx.lineTo(sx + ssize * 2.5, sy);
+    ctx.moveTo(sx, sy - ssize * 2.5); ctx.lineTo(sx, sy + ssize * 2.5);
     ctx.stroke();
+    // 中心の点
+    ctx.beginPath();
+    ctx.arc(sx, sy, ssize, 0, Math.PI * 2);
+    ctx.fill();
   }
-  // 本体 (放射グラデで光るボール)
-  const grad = ctx.createRadialGradient(r.x - 4, r.y - 4, 1, r.x, r.y, baseR * scale);
-  grad.addColorStop(0, "#fff");
-  grad.addColorStop(0.4, r.color);
-  grad.addColorStop(1, "#222");
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.arc(r.x, r.y, baseR * scale, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = "#fff";
-  ctx.beginPath();
-  ctx.arc(r.x, r.y, baseR * scale, 0, Math.PI * 2);
-  ctx.stroke();
   ctx.shadowBlur = 0;
 
-  // ラベル
+  // 本体: 5つ星 (slow rotate + 虹色グラデ)
+  ctx.save();
+  ctx.translate(r.x, r.y);
+  ctx.rotate(t * 0.012);
+  const POINTS = 10;     // 内外交互
+  const outerR = rr * 1.15;
+  const innerR = rr * 0.50;
+  ctx.beginPath();
+  for (let i = 0; i < POINTS; i++) {
+    const ang = (i / POINTS) * Math.PI * 2 - Math.PI / 2;
+    const rad = (i % 2 === 0) ? outerR : innerR;
+    const px = Math.cos(ang) * rad;
+    const py = Math.sin(ang) * rad;
+    if (i === 0) ctx.moveTo(px, py);
+    else         ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  // ベースの本体カラーから虹色グラデへ
+  const hueBase = (t * 2.5) % 360;
+  const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, outerR);
+  grad.addColorStop(0,    "#ffffff");
+  grad.addColorStop(0.35, `hsl(${hueBase}, 100%, 75%)`);
+  grad.addColorStop(0.75, r.color);
+  grad.addColorStop(1,    `hsl(${(hueBase + 180) % 360}, 90%, 55%)`);
+  ctx.shadowColor = r.color;
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = grad;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  // 縁取り
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(255,255,255,0.95)";
+  ctx.stroke();
+  // 内側のハイライト線 (5本)
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(255,255,255,0.4)";
+  for (let i = 0; i < 5; i++) {
+    const ang = (i / 5) * Math.PI * 2 - Math.PI / 2;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(ang) * outerR * 0.95, Math.sin(ang) * outerR * 0.95);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // ラベル (中央)
   ctx.fillStyle = "#fff";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.font = `bold ${Math.round(18 * scale)}px ui-monospace, Menlo, monospace`;
-  ctx.shadowColor = "rgba(0,0,0,0.6)";
+  ctx.font = `bold ${Math.round(15 * scale)}px ui-monospace, Menlo, monospace`;
+  ctx.shadowColor = "rgba(0,0,0,0.7)";
   ctx.shadowBlur = 4;
   ctx.fillText(r.label, r.x, r.y);
   ctx.shadowBlur = 0;
@@ -1963,7 +2128,7 @@ function drawRareChar() {
   // 残り時間バー
   const barW = 46;
   const barX = r.x - barW / 2;
-  const barY = r.y + baseR + 10;
+  const barY = r.y + rr + 14;
   ctx.fillStyle = "rgba(0,0,0,0.55)";
   ctx.fillRect(barX, barY, barW, 4);
   ctx.fillStyle = r.color;
@@ -2082,31 +2247,19 @@ function drawSlot() {
   const isSeven = matched && slotMatchValue === 7;
   ctx.save();
 
-  // マッチ時の光彩
+  // マッチ時の柔らかい光彩 (花火本体は別途打ち上げパーティクルで表現)
   if (matched) {
     const t = slotMatchTimer;
     const pulse = 0.55 + 0.45 * Math.sin(t * 0.35);
     const baseColor = isSeven ? "255, 100, 80" : (slotMatchValue % 2 === 1 ? "255, 120, 160" : "255, 215, 80");
+    // 筐体の周りにパルスする虹色の薄いオーラ
     ctx.shadowColor = `rgba(${baseColor}, ${pulse})`;
-    ctx.shadowBlur  = 50 + 30 * pulse;
-    ctx.strokeStyle = `rgba(${baseColor}, ${pulse})`;
-    ctx.lineWidth = 3;
-    const cxp = x + w / 2, cyp = y + h / 2;
-    const rays = isSeven ? 18 : 12;
-    for (let i = 0; i < rays; i++) {
-      const ang = (i / rays) * Math.PI * 2 + t * 0.05;
-      const r1 = 70 + 8 * pulse;
-      const r2 = 110 + 18 * pulse;
-      ctx.beginPath();
-      ctx.moveTo(cxp + Math.cos(ang) * r1, cyp + Math.sin(ang) * r1);
-      ctx.lineTo(cxp + Math.cos(ang) * r2, cyp + Math.sin(ang) * r2);
-      ctx.stroke();
-    }
-    // 二重リング
+    ctx.shadowBlur  = 36 + 20 * pulse;
+    ctx.strokeStyle = `rgba(${baseColor}, ${pulse * 0.6})`;
     ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(cxp, cyp, 60 + 6 * pulse, 0, Math.PI * 2);
-    ctx.stroke();
+    ctx.strokeRect(x - SLOT_FRAME_PAD - 4, y - SLOT_FRAME_PAD - 4,
+                   w + SLOT_FRAME_PAD * 2 + 8, h + SLOT_FRAME_PAD * 2 + 8);
+    ctx.shadowBlur = 0;
   }
 
   // 確変中の常時グロー (虹色っぽく回す)
