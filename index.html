@@ -1,0 +1,2700 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="theme-color" content="#0a0a14" />
+<title>Pinball</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #0a0a14;
+    color: #eee;
+    font-family: -apple-system, "Hiragino Kaku Gothic ProN", "Segoe UI", sans-serif;
+    height: 100%;
+    overflow: hidden;
+    /* iOS Safari でテキスト選択・ハイライト・コールアウトを抑止 */
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+  #wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 6px;
+    padding: 4px;
+    box-sizing: border-box;
+  }
+  canvas {
+    background: linear-gradient(#10122a, #05060f);
+    border: 2px solid #2a2c4a;
+    border-radius: 14px;
+    box-shadow: 0 0 60px rgba(80, 100, 255, 0.25);
+    /* モバイル対応: ビューポートに収まるよう自動でスケール */
+    display: block;
+    max-width: calc(100vw - 12px);
+    max-height: calc(100vh - 70px);   /* 旧ブラウザ向けフォールバック */
+    max-height: calc(100dvh - 70px);  /* 動的ビューポート (iOS Safari のアドレスバー伸縮対応) */
+    width: auto;
+    height: auto;
+    aspect-ratio: 480 / 780;
+    /* タッチ操作中にブラウザがズーム/スクロール介入しないよう */
+    touch-action: none;
+  }
+  #help {
+    color: #9aa0c8;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    text-align: center;
+    line-height: 1.55;
+    padding: 0 6px;
+    max-width: 100vw;
+    box-sizing: border-box;
+  }
+  #help b { color: #fff; }
+  .mobile-only { display: none; }
+  .desktop-only { display: inline; }
+  @media (hover: none) and (pointer: coarse) {
+    .mobile-only { display: inline; }
+    .desktop-only { display: none; }
+    #help { font-size: 10px; }
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv" width="480" height="780"></canvas>
+  <div id="help">
+    <span class="desktop-only">
+      <b>Space</b>: 押し続けてチャージ → 離して発射
+      <b>← / Z</b>: 左フリッパー
+      <b>→ / M</b>: 右フリッパー
+      <b>R</b>: リスタート
+    </span>
+    <span class="mobile-only">
+      <b>画面タップ</b>でプランジャーをチャージ → 離して発射 / <b>左半分タップ</b>=左フリッパー / <b>右半分タップ</b>=右フリッパー / GAME OVER でタップしてリスタート
+    </span>
+    <br>
+    <b style="color:#ffd166">JACKPOT</b> で左レーン開放 → <b style="color:#ffd166">3 LOCK</b> でマルチボール+ボス出現
+  </div>
+</div>
+<script>
+"use strict";
+
+// ---------- 基本設定 ----------
+const cv  = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const W = cv.width;     // 480
+const H = cv.height;    // 780
+
+// 物理パラメータ
+const GRAVITY = 0.22;
+const FRICTION = 0.999;
+const BALL_R = 10;
+const MAX_SPEED = 22;
+const FLIPPER_RESTITUTION = 1.25;
+const WALL_RESTITUTION = 0.78;
+const BUMPER_RESTITUTION = 1.55;
+
+// 台の形(上部が丸いピンボール台 + 左右対称のサイドレーン)
+// 右レーンはプランジャー、左レーンはキックバック (落ちた球を打ち上げ直す)。
+const WALL = 18;
+const PLUNGER_LANE_W = 36;
+const PLUNGER_X      = W - WALL - PLUNGER_LANE_W;     // レーン仕切り x = 426
+const LEFT_LANE_X    = WALL + PLUNGER_LANE_W;         // 左レーン仕切り x = 54
+const TOP_R = (W - WALL * 2) / 2;                     // 半円半径 = 222
+const TOP_CY = WALL + TOP_R;                          // = 240
+const TOP_CX = WALL + TOP_R;                          // = 240
+const PLUNGER_BALL_X   = PLUNGER_X + PLUNGER_LANE_W / 2; // = 444
+const LEFT_LANE_BALL_X = WALL + PLUNGER_LANE_W / 2;     // = 36
+
+// レーン仕切り(上から下まで)。仕切り上端は半円中心より下に置き、
+// ボールが上に抜けたら自由に左右へ流れる
+const LANE_GATE_TOP_Y = TOP_CY + 25;   // 265 — ここより上で仕切りがなくなる
+
+// フリッパー(両者の間に1ボールがやっと通る隙間)
+const FLIPPER_LEN = 78;
+const FLIPPER_THICK = 14;
+const REST_ANGLE   = 0.50;     // 静止時(下向き、tip が pivot より下)
+const ACTIVE_ANGLE = -0.55;    // 押下時(tip が pivot より上)
+const FLIPPER_OMEGA = 0.55;    // 角速度
+
+const FLIPPER_Y   = H - 130;                          // = 650
+// TIP_GAP は tip 中心線同士の距離。実際の通過幅 = TIP_GAP - FLIPPER_THICK。
+// ボール直径20 + 余裕6 ≈ 26 になるよう TIP_GAP=40。
+const TIP_GAP = 40;
+const PIVOT_DX = FLIPPER_LEN * Math.cos(REST_ANGLE) + TIP_GAP / 2;
+const LEFT_PIVOT  = { x: W / 2 - PIVOT_DX, y: FLIPPER_Y };
+const RIGHT_PIVOT = { x: W / 2 + PIVOT_DX, y: FLIPPER_Y };
+
+// 中央のドレイン (フリッパー tip 間の通過可能幅にぴったり合わせる)
+const DRAIN_GAP = TIP_GAP - FLIPPER_THICK; // = 26
+const DRAIN_X1 = W / 2 - DRAIN_GAP / 2;
+const DRAIN_X2 = W / 2 + DRAIN_GAP / 2;
+
+// フリッパーより外側を塞ぐ「サイドブロック」。
+// 上(外側)から下(pivot)へ向かって下る斜面にして、外側に来た球は必ず pivot 上 =
+// フリッパーの根元へ滑り落ちるようにする。
+// 斜面の終点は pivot ちょうどではなく、フリッパー静止位置の内側 (pivot から
+// 少し tip 側) に埋め込むことで、フリッパーの当たり判定が斜面終点を覆い、
+// pivot 横の隙間に球が詰まらないようにする。
+const sideBlocks = [
+  // 左: 左レーン仕切りの上(外)から左フリッパー静止位置の内側へ斜め下
+  { ax: LEFT_LANE_X, ay: FLIPPER_Y - 60, bx: LEFT_PIVOT.x  + 12, by: LEFT_PIVOT.y + 7 },
+  // 右: 右レーン仕切りの上(外)から右フリッパー静止位置の内側へ斜め下
+  { ax: PLUNGER_X,   ay: FLIPPER_Y - 60, bx: RIGHT_PIVOT.x - 12, by: RIGHT_PIVOT.y + 7 },
+];
+
+// 底面: 水平な床ではなく中央ドレインへ下る V 字スロープ。
+// フリッパーで弾き損ねた球が左右の隅で水平に弾み続けて止まるのを防ぎ、
+// 必ずドレインへ転がしてアウトを確定させる。
+//
+// 注意: collideSegment はスロープ端点に半径 BALL_R+thickness=14 の丸い当たり
+// 判定を作る。スロープを DRAIN_X1 / DRAIN_X2 ぴったりまで伸ばすと、左右の
+// 端点判定円(直径28)がドレイン開口部(幅 DRAIN_GAP=26)で重なって
+// しまい、中央へ落ちようとした球を弾き返してしまう。
+// そのため、スロープ端をドレイン端より少し手前で止めて中央の落下経路を
+// 確実に空けておく。
+const SLOPE_END_INSET = 10;
+const bottomSlopes = [
+  // 左床: 左レーン仕切りから ドレイン左端の少し手前へ下る
+  { ax: LEFT_LANE_X,                ay: H - WALL - 55, bx: DRAIN_X1 - SLOPE_END_INSET, by: H - WALL - 1 },
+  // 右床: ドレイン右端の少し奥から 右レーン仕切りへ上る
+  { ax: DRAIN_X2 + SLOPE_END_INSET, ay: H - WALL - 1,  bx: PLUNGER_X,                  by: H - WALL - 55 },
+];
+
+// バンパー(中央軸 W/2 = 240 を対称軸として左右対称に配置)
+// スロット (上部 y=120〜176) とスリングショット (下部 y=520〜560) の間に収める。
+const bumpers = [
+  // 中央上 (1個): 中央のキャップに乗ってスロットへ運ぶハイスコア
+  { x: 240, y: 230, r: 26, color: "#ff4d6d", score: 200 },
+  // 中段ペア
+  { x: 165, y: 320, r: 24, color: "#7cffb2", score: 150 },
+  { x: 315, y: 320, r: 24, color: "#7cffb2", score: 150 },
+  // 下段ペア (ドロップターゲット下段との隙間を確保するために少し上に)
+  { x: 130, y: 400, r: 22, color: "#42e2f5", score: 100 },
+  { x: 350, y: 400, r: 22, color: "#42e2f5", score: 100 },
+];
+
+// ドロップターゲット (左右対称の縦3連 × 2列)
+// 当たると倒れ、3つ揃って倒すと大ボーナス + 全復活 (色変更)。
+const DROP_W = 26;
+const DROP_H = 8;
+const DROP_LEFT_X  = 75;          // 左列 (LEFT_LANE_X=54 の少し内側)
+const DROP_RIGHT_X = W - 75 - DROP_W;  // 右列 (鏡像) = 379
+const DROP_YS = [275, 355, 455];   // 縦に3つ (バンパー段の隙間に位置)
+const DROP_COLOR_NORMAL = "#ffd166";
+const DROP_COLOR_BONUS  = "#ff5577";  // 全リセット直後の "Hot" 状態
+const DROP_HOT_FRAMES = 600;          // 全部倒した直後にこのフレーム数だけ高得点モード
+function makeDropColumn(x, side) {
+  return DROP_YS.map(y => ({
+    x, y, w: DROP_W, h: DROP_H, side,
+    down: false, downTimer: 0,   // down=倒れている。downTimer 経過で復活ではなく、列全部倒したら復活
+    flash: 0,
+  }));
+}
+const dropTargets = [
+  ...makeDropColumn(DROP_LEFT_X,  "L"),
+  ...makeDropColumn(DROP_RIGHT_X, "R"),
+];
+let dropHotFrames = 0;   // > 0 の間 全ターゲット得点 2倍 + 色変更
+
+// スピナー (レーンを通過すると回転、回転1回ごとに加点)
+// 中段、左右対称の位置。短い縦の線分として実装し、ボールが左右どちらから
+// 突入しても回転 + 加点する。
+const spinners = [
+  { x: 95,        y: 200, h: 26, angle: 0, omega: 0, score: 30, flash: 0, color: "#a78bfa" },
+  { x: W - 95,    y: 200, h: 26, angle: 0, omega: 0, score: 30, flash: 0, color: "#a78bfa" },
+];
+
+// 上部スロット (ボールを当てるとリールがランダム抽選 → 3 つ揃うと高得点)
+const SLOT_REEL_W = 38;
+const SLOT_REEL_H = 50;
+const SLOT_GAP    = 6;
+const SLOT_TOTAL_W = 3 * SLOT_REEL_W + 2 * SLOT_GAP;
+const SLOT_X = W / 2 - SLOT_TOTAL_W / 2;
+const SLOT_Y = 120;
+const SLOT_FRAME_PAD = 6;
+
+const slotReels = [
+  { num: 7, spinFrames: 0, finalNum: 7 },
+  { num: 3, spinFrames: 0, finalNum: 3 },
+  { num: 5, spinFrames: 0, finalNum: 5 },
+];
+// 停止順 (リールインデックス): 左(0) → 右(2) → 中(1)。中央が最後に止まる
+const SLOT_STOP_ORDER = [0, 2, 1];
+const SLOT_STOP_FRAMES = [28, 56, 92];   // i 番目に止まるリールの spinFrames
+let slotState = "idle";          // "idle" | "spinning" | "matched"
+let slotMatchTimer = 0;          // 演出残フレーム
+let slotMatchValue = 0;
+let slotReachActive = false;     // REACH 状態(中だけ回転中で他2つ一致)
+let slotReachTimer = 0;
+let slotMatchScreenFlash = 0;    // 当選時の画面フラッシュ
+let kakuhenActive = false;       // 確率変動タイム中
+let frameCount = 0;
+
+// 当選時の粒子エフェクト
+const slotParticles = [];
+function spawnSlotParticles(num) {
+  const palette = (num === 7)
+    ? ["#ffd166", "#ff5577", "#fff4b0", "#ffffff", "#ff9933"]
+    : (num % 2 === 1)
+      ? ["#ff5577", "#ffd166", "#fff", "#ffaa55"]      // 奇数 = 確変色
+      : ["#42e2f5", "#7cffb2", "#fff4b0", "#fff"];      // 偶数 = クール色
+  const cx = SLOT_X + SLOT_TOTAL_W / 2;
+  const cy = SLOT_Y + SLOT_REEL_H / 2;
+  const count = (num === 7) ? 90 : 60;
+  for (let i = 0; i < count; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    const sp = 2 + Math.random() * 8;
+    slotParticles.push({
+      x: cx, y: cy,
+      vx: Math.cos(ang) * sp,
+      vy: Math.sin(ang) * sp - 1.5,
+      life: 60 + (Math.random() * 50 | 0),
+      color: palette[i % palette.length],
+      size: 1.5 + Math.random() * 2.5,
+    });
+  }
+}
+function updateSlotParticles() {
+  for (let i = slotParticles.length - 1; i >= 0; i--) {
+    const p = slotParticles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.14;
+    p.vx *= 0.985;
+    p.life--;
+    if (p.life <= 0) slotParticles.splice(i, 1);
+  }
+}
+function drawSlotParticles() {
+  ctx.save();
+  for (const p of slotParticles) {
+    const a = Math.min(1, p.life / 35);
+    ctx.globalAlpha = a;
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur = 6;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// スコア加算ポップアップ ("+150" などの浮き上がるテキスト)
+const scorePopups = [];
+function addScorePopup(x, y, value, color) {
+  scorePopups.push({ x, y, value, color: color || "#ffd166", life: 50, maxLife: 50 });
+}
+
+// ---------- 効果音 (Web Audio) ----------
+// AudioContext はユーザー操作後でないと resume できないため遅延初期化。
+let audioCtx = null;
+let audioReady = false;
+function ensureAudio() {
+  if (audioCtx) return;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return;
+  audioCtx = new Ctx();
+  audioReady = true;
+}
+function unlockAudio() {
+  ensureAudio();
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+}
+function playBeep(freq, duration, vol, type) {
+  if (!audioReady || !audioCtx) return;
+  const t0 = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type || "square";
+  osc.frequency.setValueAtTime(freq, t0);
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(vol, t0 + 0.005);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(t0);
+  osc.stop(t0 + duration + 0.02);
+}
+function playSlotTick(reelIdx) {
+  // リールごとに少し違う音程で「カチッ」
+  playBeep(720 + reelIdx * 120, 0.04, 0.07, "square");
+}
+function playSlotStop(reelIdx) {
+  playBeep(440 - reelIdx * 60, 0.10, 0.15, "triangle");
+}
+function playJackpot(big) {
+  if (!audioReady) return;
+  const notes = big
+    ? [523, 659, 784, 1047, 1319, 1568, 2093, 2637]   // 7 揃い: 長いファンファーレ
+    : [523, 659, 784, 1047, 1319];                     // 通常: C-E-G-C-E
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.18, 0.20, "triangle"), i * 80);
+  });
+}
+function playReach() {
+  if (!audioReady || !audioCtx) return;
+  // 上昇する緊張音
+  const t0 = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = "sawtooth";
+  osc.frequency.setValueAtTime(280, t0);
+  osc.frequency.exponentialRampToValueAtTime(880, t0 + 0.55);
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(0.16, t0 + 0.04);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.6);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(t0);
+  osc.stop(t0 + 0.65);
+}
+function playKakuhenStart() {
+  if (!audioReady) return;
+  const notes = [659, 784, 988, 1175, 1319, 1568];   // E-G-B-D-E-G 上昇
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.14, 0.20, "square"), i * 60);
+  });
+}
+function playBumper(score) {
+  // 高得点ほど高めの音
+  const f = 260 + Math.min(8, score / 25) * 24;
+  playBeep(f, 0.07, 0.13, "sine");
+}
+function playSling()   { playBeep(180, 0.05, 0.10, "sawtooth"); }
+function playPlunger() { playBeep(140, 0.20, 0.18, "sawtooth"); }
+
+// --- ドロップターゲット用 (スロットの jackpot とは別系統)
+// 列クリア: 短い 3 連スタッカート (square 波)、低めから上昇
+function playDropClear() {
+  if (!audioReady) return;
+  const notes = [392, 523, 659];   // G-C-E (Cmaj 上昇)
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.10, 0.18, "square"), i * 55);
+  });
+}
+// 両列クリア (HOT モード突入): 鋭いノコギリ波の 6 連、より派手だが
+// jackpot のリッチなトライアングル系とは音色も間隔も明確に違う。
+function playDropAllClear() {
+  if (!audioReady) return;
+  const notes = [330, 440, 554, 659, 880, 1108];   // E-A-C#-E-A-C# (オクターブ上昇)
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.12, 0.20, "sawtooth"), i * 50);
+  });
+}
+
+// --- レアキャラ用 ---
+function playRareSpawn() {
+  if (!audioReady) return;
+  // 高音のキラキラ — チャイム調 (sine)、上昇 → 下降 → 上昇
+  const notes = [880, 1318, 988, 1568];
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.10, 0.20, "sine"), i * 70);
+  });
+}
+function playRareHit() {
+  if (!audioReady) return;
+  // 大ヒットのファンファーレ — 高速アルペジオ
+  const notes = [1318, 1760, 2093, 2637, 3136, 2637, 2093, 2637, 3136];
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.16, 0.22, "triangle"), i * 70);
+  });
+}
+function playRareExpire() {
+  if (!audioReady) return;
+  // 取り逃した: 下降 (悲しげ)
+  const notes = [880, 740, 622, 523];
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.10, 0.13, "triangle"), i * 70);
+  });
+}
+// --- マルチボール & ボス戦用 ---
+function playKickbackArm() {
+  // ロック受付開始: 上昇する 4 音 (扉が開く感じ)
+  if (!audioReady) return;
+  const notes = [440, 587, 740, 880];
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.10, 0.18, "triangle"), i * 50);
+  });
+}
+function playLockBall() {
+  // 球がロックされた音: 短いクリック + 高音
+  if (!audioReady || !audioCtx) return;
+  const t0 = audioCtx.currentTime;
+  const o1 = audioCtx.createOscillator();
+  const g1 = audioCtx.createGain();
+  o1.type = "square";
+  o1.frequency.setValueAtTime(1200, t0);
+  o1.frequency.exponentialRampToValueAtTime(440, t0 + 0.05);
+  g1.gain.setValueAtTime(0.0001, t0);
+  g1.gain.exponentialRampToValueAtTime(0.18, t0 + 0.005);
+  g1.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.08);
+  o1.connect(g1).connect(audioCtx.destination);
+  o1.start(t0); o1.stop(t0 + 0.1);
+  setTimeout(() => playBeep(880, 0.18, 0.16, "triangle"), 60);
+}
+function playMultiballStart() {
+  // マルチボール開始: 派手なファンファーレ
+  if (!audioReady) return;
+  const notes = [262, 392, 523, 659, 784, 1047, 1319, 1568, 2093, 2637];
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.16, 0.22, "square"), i * 70);
+  });
+}
+function playBossHit() {
+  if (!audioReady) return;
+  playBeep(180, 0.10, 0.20, "sawtooth");
+  setTimeout(() => playBeep(120, 0.08, 0.15, "sawtooth"), 30);
+}
+function playBossDefeat() {
+  // 撃破ファンファーレ (jackpot とは音色を変える: トライアングル長め)
+  if (!audioReady) return;
+  const notes = [523, 659, 784, 1047, 1319, 1568, 2093, 2637];
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.20, 0.22, "triangle"), i * 90);
+  });
+}
+function playBossEscape() {
+  // 逃走音 (下降アルペジオ)
+  if (!audioReady) return;
+  const notes = [880, 740, 587, 440, 330, 247];
+  notes.forEach((f, i) => {
+    setTimeout(() => playBeep(f, 0.14, 0.16, "sawtooth"), i * 75);
+  });
+}
+
+function playDrain() {
+  // "ボヨーン" と下がる音
+  if (!audioReady || !audioCtx) return;
+  const t0 = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = "sawtooth";
+  osc.frequency.setValueAtTime(420, t0);
+  osc.frequency.exponentialRampToValueAtTime(80, t0 + 0.45);
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(0.18, t0 + 0.01);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.5);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(t0);
+  osc.stop(t0 + 0.55);
+}
+
+// 斜めスリングショット(フリッパーの真上の三角バンパー)
+// フリッパー tip の少し上に山型に置いて、落下中の球を中央へ誘導する
+// 注意: 左右のレーン仕切り(LEFT_LANE_X / PLUNGER_X)より内側に収めて、
+//       レーン内の球と干渉しないようにする。
+const SLING_TOP_Y = FLIPPER_Y - 90;
+const slingshots = [
+  { ax: LEFT_LANE_X + 10, ay: H - 260, bx: LEFT_PIVOT.x  - 30, by: SLING_TOP_Y, color: "#ffaa55" },
+  { ax: PLUNGER_X   - 10, ay: H - 260, bx: RIGHT_PIVOT.x + 30, by: SLING_TOP_Y, color: "#ffaa55" },
+];
+
+// ---------- 状態 ----------
+let ball = null;
+let onPlunger = true;
+let plungerCharge = 0;
+let plungerHolding = false;
+
+let leftAngle  = REST_ANGLE;
+let rightAngle = REST_ANGLE;
+let leftOmega  = 0;
+let rightOmega = 0;
+let leftHeld = false;
+let rightHeld = false;
+
+let score = 0;
+// iOS Safari プライベートモードでは localStorage が throw する場合があるので保護
+function safeStorageGet(k)    { try { return localStorage.getItem(k); } catch (_) { return null; } }
+function safeStorageSet(k, v) { try { localStorage.setItem(k, v); }    catch (_) { /* ignore */ } }
+let high  = parseInt(safeStorageGet("pinball_hi") || "0", 10);
+let lives = 3;
+let gameOver = false;
+let lifeLostFlash = 0;   // 残機が減ったとき画面を赤くフラッシュ
+let kickbackFlash = 0;   // 左レーンキックバック発動時のフラッシュ
+
+// ---------- マルチボール & ボス戦 ----------
+// スロットでジャックポット (3つ揃い) が出たとき、左キックバックレーン上端の
+// ゲートが KICKBACK_ARM_FRAMES の間だけ開放される。その間に左レーンへ
+// 入った球は底に着くと「ロック」され、3個ロックでマルチボール+ボス戦開始。
+const LOCK_TARGET            = 3;            // 3 ロックでマルチボール開始
+const KICKBACK_ARM_FRAMES    = 8 * 60;       // ロック受付ウィンドウ (8秒)
+const MULTIBALL_LAUNCH_INTERVAL = 22;        // ロック球を順次キックバック発射する間隔
+
+let extraBalls = [];                         // マルチボール中の追加球
+let lockedBalls = [];                        // 左レーンに保持中の球 (描画用)
+let lockProgress = 0;                        // 現在のロック数 0..LOCK_TARGET
+let kickbackArmedFrames = 0;                 // > 0 の間、左レーン上端ゲートが開く
+let multiballActive = false;
+let multiballBanner = 0;                     // マルチボール開始バナー残フレーム
+let pendingLaunchCount = 0;                  // 左キックバックから発射する待機球数
+let pendingLaunchTimer = 0;                  // 次の発射までのフレーム
+
+// ボス: マルチボール突入時に中央上部に出現。30秒以内に倒すと大ボーナス。
+const BOSS_HP_MAX     = 8;
+const BOSS_TIME_FRAMES = 30 * 60;            // 30秒で逃走
+const BOSS_R          = 22;
+const BOSS_BASE_Y     = 230;                 // 中央上バンパーの位置を引き継ぐ
+const BOSS_X_MIN      = LEFT_LANE_X + 32;
+const BOSS_X_MAX      = PLUNGER_X    - 32;
+const BOSS_BONUS      = 10000;               // 撃破ボーナス (7揃い相当)
+const BOSS_HIT_BONUS  = 200;                 // 1発当てるごと
+let boss = null;                             // null = 不在
+
+// ---------- レアキャラ ----------
+// 不定期 (30〜60 秒のランダムタイマー) または特定条件 (全ドロップクリア /
+// 7 揃い jackpot) で出現する高得点ターゲット。プレイ中の球が当てられたら
+// 大量得点 + 派手な演出。時間切れで自然消滅する。
+let rareChar = null;
+let nextRareTimer = 0;          // 次のランダム出現までのフレーム数
+const RARE_RANDOM_MIN_S = 30;   // 最短間隔
+const RARE_RANDOM_MAX_S = 60;   // 最長間隔
+// スロット下端 (y≈176) と中央上バンパー上端 (y≈204) の間の細い帯に
+// 収める。半径 14 で y=190 に固定すれば衝突可能サイズを残しつつ
+// バンパーやスロットと重ならない。
+const RARE_RADIUS = 14;
+const RARE_Y      = 190;
+function rollNextRareTimer() {
+  return (RARE_RANDOM_MIN_S + Math.random() * (RARE_RANDOM_MAX_S - RARE_RANDOM_MIN_S)) * 60 | 0;
+}
+const RARE_PRESETS = {
+  // type: 出現理由ごとに見た目・寿命・配点が違う
+  random:   { life: 8  * 60, bonus: 8000,  color: "#42e2f5", label: "★", title: "RARE!"      },
+  drop_all: { life: 12 * 60, bonus: 15000, color: "#ff5577", label: "♥", title: "BONUS RARE!"  },
+  slot_777: { life: 15 * 60, bonus: 25000, color: "#ffd166", label: "7", title: "MEGA RARE!"   },
+};
+function spawnRareChar(reason) {
+  // 既に出現中なら寿命を上書き (新しい reason の方が条件が強いので置き換え)
+  const cfg = RARE_PRESETS[reason] || RARE_PRESETS.random;
+  rareChar = {
+    x: W / 2,
+    y: RARE_Y,
+    vx: 1.6 * (Math.random() < 0.5 ? -1 : 1),
+    life: cfg.life,
+    maxLife: cfg.life,
+    color: cfg.color,
+    label: cfg.label,
+    bonus: cfg.bonus,
+    title:  cfg.title,
+    reason,
+    spawnAnim: 24,    // 出現時の拡大アニメ残フレーム
+  };
+  playRareSpawn();
+  addScorePopup(W / 2, RARE_Y - 22, cfg.title, cfg.color);
+}
+function updateRareChar() {
+  if (rareChar) {
+    // 横移動のみ。y は固定 (スロット下/バンパー上の細い帯に収める)。
+    rareChar.x += rareChar.vx;
+    rareChar.y = RARE_Y;
+    // 場内端で反射
+    const minX = LEFT_LANE_X + RARE_RADIUS + 8;
+    const maxX = PLUNGER_X   - RARE_RADIUS - 8;
+    if (rareChar.x < minX) { rareChar.x = minX; rareChar.vx = Math.abs(rareChar.vx); }
+    if (rareChar.x > maxX) { rareChar.x = maxX; rareChar.vx = -Math.abs(rareChar.vx); }
+    if (rareChar.spawnAnim > 0) rareChar.spawnAnim--;
+    rareChar.life--;
+    if (rareChar.life <= 0) {
+      playRareExpire();
+      rareChar = null;
+      nextRareTimer = rollNextRareTimer();
+    }
+  } else {
+    // ランダム出現タイマー (球がプレイ中の時だけ進める。マルチボール中も含む)
+    const anyInPlay = (ball && !onPlunger) || extraBalls.length > 0;
+    if (anyInPlay && !gameOver) {
+      if (--nextRareTimer <= 0) {
+        spawnRareChar("random");
+      }
+    }
+  }
+}
+
+// ---------- マルチボール & ボス ----------
+function startKickbackArmFromJackpot() {
+  // スロットでジャックポット (任意の3つ揃い) が出たら左キックバックレーンを 8 秒間開放
+  if (multiballActive) return;
+  if (lockProgress >= LOCK_TARGET) return;
+  kickbackArmedFrames = KICKBACK_ARM_FRAMES;
+  addScorePopup(LEFT_LANE_BALL_X, LANE_GATE_TOP_Y - 14, "GATE OPEN!", "#ffd166");
+  playKickbackArm();
+}
+
+function updateKickbackArmTimer() {
+  if (kickbackArmedFrames > 0) kickbackArmedFrames--;
+}
+
+function spawnBoss() {
+  boss = {
+    x: W / 2,
+    y: BOSS_BASE_Y,
+    vx: 1.6 * (Math.random() < 0.5 ? -1 : 1),
+    hp: BOSS_HP_MAX,
+    timeLeft: BOSS_TIME_FRAMES,
+    hitFlash: 0,
+    alive: true,
+    escaping: false,
+    escapeFrames: 0,
+    spawnAnim: 30,
+    deathAnim: 0,
+  };
+}
+
+function bossEscape() {
+  if (!boss) return;
+  boss.escaping = true;
+  boss.escapeFrames = 60;   // 1秒かけて逃走
+  playBossEscape();
+  addScorePopup(W / 2, H / 2, "BOSS ESCAPED...", "#9aa0c8");
+}
+
+function bossDefeat() {
+  if (!boss) return;
+  boss.alive = false;
+  boss.deathAnim = 60;
+  score += BOSS_BONUS;
+  addScorePopup(W / 2, H / 2 - 20, BOSS_BONUS, "#ffd166");
+  addScorePopup(W / 2, H / 2 + 8, "BOSS DEFEATED!", "#ff5577");
+  playBossDefeat();
+  spawnSlotParticles(7);
+  slotMatchScreenFlash = 50;
+  // 撃破ボーナスとして確変突入 (既に確変中なら継続)
+  if (!kakuhenActive) {
+    kakuhenActive = true;
+    playKakuhenStart();
+    addScorePopup(W / 2, H / 2 + 32, "確変START!", "#ff5577");
+  }
+}
+
+function updateBoss() {
+  if (!boss) return;
+  if (boss.spawnAnim > 0) boss.spawnAnim--;
+  if (boss.hitFlash > 0) boss.hitFlash--;
+  if (boss.escaping) {
+    boss.escapeFrames--;
+    boss.y -= 1.5;   // 上にスーッと消える
+    if (boss.escapeFrames <= 0) boss = null;
+    return;
+  }
+  if (!boss.alive) {
+    boss.deathAnim--;
+    if (boss.deathAnim <= 0) boss = null;
+    return;
+  }
+  // 横移動 + 縦の揺れ (sin)
+  boss.x += boss.vx;
+  if (boss.x < BOSS_X_MIN) { boss.x = BOSS_X_MIN; boss.vx = Math.abs(boss.vx); }
+  if (boss.x > BOSS_X_MAX) { boss.x = BOSS_X_MAX; boss.vx = -Math.abs(boss.vx); }
+  boss.y = BOSS_BASE_Y + Math.sin(frameCount * 0.05) * 12;
+  // 残り時間
+  boss.timeLeft--;
+  if (boss.timeLeft <= 0) bossEscape();
+}
+
+function startMultiball() {
+  multiballActive = true;
+  multiballBanner = 180;
+  // ロックされた LOCK_TARGET 個の球を順次キックバックから発射する
+  pendingLaunchCount = LOCK_TARGET;
+  pendingLaunchTimer = 30;   // 開始バナー表示のため少し待つ
+  spawnBoss();
+  playMultiballStart();
+  addScorePopup(W / 2, H / 2 - 50, "MULTIBALL!", "#ff5577");
+  // プランジャーに球が待機中なら一緒に放出する (進行を止めないため)
+  if (onPlunger) {
+    ball = {
+      x: PLUNGER_BALL_X,
+      y: PLUNGER_REST_Y - BALL_R,
+      vx: 0,
+      vy: -22,
+    };
+    onPlunger = false;
+    plungerBallY = PLUNGER_REST_Y;
+    plungerCharge = 0;
+  }
+}
+
+function updateMultiballLaunches() {
+  if (pendingLaunchCount <= 0) return;
+  if (pendingLaunchTimer > 0) { pendingLaunchTimer--; return; }
+  // 左キックバックから発射
+  const newBall = {
+    x: LEFT_LANE_BALL_X,
+    y: H - WALL - BALL_R,
+    vx: (Math.random() - 0.5) * 2,
+    vy: -(16 + Math.random() * 4),
+  };
+  if (!ball) {
+    ball = newBall;
+    onPlunger = false;
+  } else {
+    extraBalls.push(newBall);
+  }
+  // 表示中のロック球を 1 個減らす (下から発射する見た目に合わせて先頭を取る)
+  if (lockedBalls.length > 0) lockedBalls.shift();
+  pendingLaunchCount--;
+  pendingLaunchTimer = MULTIBALL_LAUNCH_INTERVAL;
+  kickbackFlash = 18;
+  playPlunger();
+}
+
+function endMultiball() {
+  multiballActive = false;
+  multiballBanner = 0;
+  pendingLaunchCount = 0;
+  pendingLaunchTimer = 0;
+  lockProgress = 0;
+  lockedBalls.length = 0;
+  // ボスが残っている場合は逃走扱い
+  if (boss && boss.alive && !boss.escaping) {
+    bossEscape();
+  }
+}
+
+function checkMultiballEnd() {
+  if (!multiballActive) return;
+  if (pendingLaunchCount > 0) return;       // まだ発射待ちがある
+  // 球が 1 個以下に減ったら通常モードへ復帰
+  const total = (ball ? 1 : 0) + extraBalls.length;
+  if (total > 1) return;
+  endMultiball();
+  // 残り球の整理: extra に 1 個残っていれば primary に昇格、0 ならプランジャーへ
+  if (!ball && extraBalls.length === 1) {
+    ball = extraBalls.pop();
+  } else if (!ball && extraBalls.length === 0) {
+    if (!gameOver) newBallToPlunger();
+  }
+}
+
+function handleBallDrain(b, isPrimary) {
+  if (multiballActive) {
+    // マルチボール中: ライフを減らさず球を消すだけ
+    if (isPrimary) ball = null;
+    return;
+  }
+  // 通常モード
+  if (kakuhenActive) {
+    addScorePopup(W / 2, H / 2, "確変中 SAVE!", "#ffd166");
+    playPlunger();
+    if (isPrimary) newBallToPlunger();
+    return;
+  }
+  lives--;
+  lifeLostFlash = 30;
+  playDrain();
+  addScorePopup(W / 2, H / 2, "-1 BALL", "#ff5577");
+  if (lives <= 0) {
+    gameOver = true;
+    if (score > high) {
+      high = score;
+      safeStorageSet("pinball_hi", String(high));
+    }
+    if (isPrimary) ball = null;
+    return;
+  }
+  if (isPrimary) newBallToPlunger();
+}
+
+function handleBallLock(b, isPrimary) {
+  // 左レーン底でロック条件成立 → 球を保持し、補充球をプランジャーへ
+  lockProgress++;
+  // 視覚的に下から積み上げて表示
+  lockedBalls.push({
+    x: LEFT_LANE_BALL_X,
+    y: H - WALL - BALL_R - 18 - (lockProgress - 1) * 26,
+  });
+  kickbackArmedFrames = 0;   // 受付終了
+  playLockBall();
+  addScorePopup(LEFT_LANE_BALL_X, H - WALL - 60, "LOCK " + lockProgress + "/" + LOCK_TARGET, "#ffd166");
+  if (lockProgress >= LOCK_TARGET) {
+    if (isPrimary) ball = null;
+    startMultiball();
+  } else {
+    if (isPrimary) newBallToPlunger();
+  }
+}
+
+// プランジャー上の待機位置 (床から余裕を持って上)
+const PLUNGER_REST_Y = H - WALL - BALL_R - 24;        // = 728
+const PLUNGER_MAX_DY = 22;                            // チャージで下がる最大距離
+let plungerBallY = PLUNGER_REST_Y;
+
+function resetAll() {
+  ball = null;
+  onPlunger = true;
+  plungerCharge = 0;
+  plungerHolding = false;
+  plungerBallY = PLUNGER_REST_Y;
+  leftAngle  = REST_ANGLE;
+  rightAngle = REST_ANGLE;
+  score = 0;
+  lives = 3;
+  gameOver = false;
+  slotState = "idle";
+  slotMatchTimer = 0;
+  slotReachActive = false;
+  slotReachTimer = 0;
+  slotMatchScreenFlash = 0;
+  kakuhenActive = false;
+  slotReels.forEach(r => {
+    r.spinFrames = 0;
+    r.num = Math.floor(Math.random() * 10);
+    r.finalNum = r.num;
+  });
+  scorePopups.length = 0;
+  slotParticles.length = 0;
+  lifeLostFlash = 0;
+  kickbackFlash = 0;
+  // ドロップターゲット全復活
+  dropTargets.forEach(d => { d.down = false; d.flash = 0; });
+  dropHotFrames = 0;
+  // スピナー停止
+  spinners.forEach(sp => { sp.angle = 0; sp.omega = 0; sp.flash = 0; });
+  // レアキャラ消去 + タイマー初期化
+  rareChar = null;
+  nextRareTimer = rollNextRareTimer();
+  // マルチボール / ボス / ロック を全リセット
+  extraBalls.length = 0;
+  lockedBalls.length = 0;
+  lockProgress = 0;
+  kickbackArmedFrames = 0;
+  multiballActive = false;
+  multiballBanner = 0;
+  pendingLaunchCount = 0;
+  pendingLaunchTimer = 0;
+  boss = null;
+}
+
+function newBallToPlunger() {
+  ball = null;
+  onPlunger = true;
+  plungerBallY = PLUNGER_REST_Y;
+  plungerCharge = 0;
+}
+
+// ---------- 入力 ----------
+window.addEventListener("keydown", e => {
+  unlockAudio();   // 最初の入力で音を解放
+  if (e.repeat) return;
+  if (e.code === "Space")    { plungerHolding = true;  e.preventDefault(); }
+  if (e.code === "ArrowLeft" || e.code === "KeyZ") leftHeld = true;
+  if (e.code === "ArrowRight"|| e.code === "KeyM") rightHeld = true;
+  if (e.code === "KeyR") resetAll();
+});
+window.addEventListener("pointerdown", unlockAudio);
+window.addEventListener("keyup", e => {
+  if (e.code === "Space") {
+    if (onPlunger && plungerCharge > 0.10) {
+      ball = {
+        x: PLUNGER_BALL_X,
+        y: plungerBallY - BALL_R,
+        vx: 0,
+        vy: -(18 + 8 * plungerCharge),  // 最低でも台のてっぺんに届く強さ
+      };
+      onPlunger = false;
+      playPlunger();
+    }
+    plungerHolding = false;
+    plungerCharge = 0;
+    plungerBallY = PLUNGER_REST_Y;
+  }
+  if (e.code === "ArrowLeft" || e.code === "KeyZ") leftHeld = false;
+  if (e.code === "ArrowRight"|| e.code === "KeyM") rightHeld = false;
+});
+
+// ---------- タッチ入力 (iPhone / Android) ----------
+// 各タッチ識別子に対して、押された時点のゾーンを記録しておく。
+// マルチタッチ対応: 左右フリッパーを同時押しできる。
+const activeTouches = new Map();   // touchId -> "left" | "right" | "plunger"
+
+function getTouchZone(touch) {
+  // プランジャー待機中は画面のどこを触ってもプランジャーチャージ
+  if (onPlunger) return "plunger";
+  // それ以外は画面の左半分=左フリッパー、右半分=右フリッパー
+  const rect = cv.getBoundingClientRect();
+  const x = touch.clientX - rect.left;
+  return (x < rect.width / 2) ? "left" : "right";
+}
+
+function plungerRelease() {
+  // 残りのタッチに別のプランジャーが含まれているかチェック
+  for (const z of activeTouches.values()) {
+    if (z === "plunger") return;   // まだ別の指が押している
+  }
+  if (onPlunger && plungerCharge > 0.10) {
+    ball = {
+      x: PLUNGER_BALL_X,
+      y: plungerBallY - BALL_R,
+      vx: 0,
+      vy: -(18 + 8 * plungerCharge),
+    };
+    onPlunger = false;
+    playPlunger();
+  }
+  plungerHolding = false;
+  plungerCharge = 0;
+  plungerBallY = PLUNGER_REST_Y;
+}
+
+cv.addEventListener("touchstart", e => {
+  e.preventDefault();
+  unlockAudio();
+  // 旧 iOS Safari が TouchList を for-of できないケースがあるので index ベース
+  for (let i = 0; i < e.changedTouches.length; i++) {
+    const t = e.changedTouches[i];
+    // GAME OVER 中はタップでリスタート (このタッチは記録しない)
+    if (gameOver) {
+      resetAll();
+      continue;
+    }
+    const zone = getTouchZone(t);
+    activeTouches.set(t.identifier, zone);
+    if (zone === "left")        leftHeld = true;
+    else if (zone === "right")  rightHeld = true;
+    else if (zone === "plunger") plungerHolding = true;
+  }
+}, { passive: false });
+
+function endTouchHandler(e) {
+  e.preventDefault();
+  for (let i = 0; i < e.changedTouches.length; i++) {
+    const t = e.changedTouches[i];
+    const zone = activeTouches.get(t.identifier);
+    if (!zone) continue;
+    activeTouches.delete(t.identifier);
+    if (zone === "plunger") {
+      plungerRelease();
+    } else if (zone === "left") {
+      let still = false;
+      for (const z of activeTouches.values()) if (z === "left")  { still = true; break; }
+      if (!still) leftHeld = false;
+    } else if (zone === "right") {
+      let still = false;
+      for (const z of activeTouches.values()) if (z === "right") { still = true; break; }
+      if (!still) rightHeld = false;
+    }
+  }
+}
+cv.addEventListener("touchend", endTouchHandler, { passive: false });
+cv.addEventListener("touchcancel", endTouchHandler, { passive: false });
+// 既定の長押しメニュー / ダブルタップズームを抑止
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("gesturestart",  e => e.preventDefault());
+cv.addEventListener("gesturechange", e => e.preventDefault());
+cv.addEventListener("gestureend",    e => e.preventDefault());
+
+// ---------- 衝突ヘルパー ----------
+function clampSpeed(b) {
+  const s = Math.hypot(b.vx, b.vy);
+  if (s > MAX_SPEED) {
+    b.vx *= MAX_SPEED / s;
+    b.vy *= MAX_SPEED / s;
+  }
+}
+
+function collideCircle(b, cx, cy, cr, restitution) {
+  const dx = b.x - cx, dy = b.y - cy;
+  const d  = Math.hypot(dx, dy);
+  const minD = cr + BALL_R;
+  if (d < minD && d > 0.0001) {
+    const nx = dx / d, ny = dy / d;
+    b.x += nx * (minD - d);
+    b.y += ny * (minD - d);
+    const vn = b.vx * nx + b.vy * ny;
+    if (vn < 0) {
+      b.vx -= (1 + restitution) * vn * nx;
+      b.vy -= (1 + restitution) * vn * ny;
+    }
+    return true;
+  }
+  return false;
+}
+
+// 角丸矩形 (スロット筐体) との衝突
+function collideRect(b, x, y, w, h, restitution) {
+  const cx = Math.max(x, Math.min(b.x, x + w));
+  const cy = Math.max(y, Math.min(b.y, y + h));
+  const dx = b.x - cx, dy = b.y - cy;
+  const inside = (b.x > x && b.x < x + w && b.y > y && b.y < y + h);
+  if (inside) {
+    // 中に入ってしまった場合は最寄り辺へ押し出す
+    const dl = b.x - x, dr = (x + w) - b.x;
+    const dt = b.y - y, db = (y + h) - b.y;
+    const m = Math.min(dl, dr, dt, db);
+    if (m === dl)      { b.x = x - BALL_R;       b.vx = -Math.abs(b.vx) * restitution; }
+    else if (m === dr) { b.x = x + w + BALL_R;   b.vx =  Math.abs(b.vx) * restitution; }
+    else if (m === dt) { b.y = y - BALL_R;       b.vy = -Math.abs(b.vy) * restitution; }
+    else               { b.y = y + h + BALL_R;   b.vy =  Math.abs(b.vy) * restitution; }
+    return true;
+  }
+  const d = Math.hypot(dx, dy);
+  if (d < BALL_R && d > 0.0001) {
+    const nx = dx / d, ny = dy / d;
+    b.x = cx + nx * BALL_R;
+    b.y = cy + ny * BALL_R;
+    const vn = b.vx * nx + b.vy * ny;
+    if (vn < 0) {
+      b.vx -= (1 + restitution) * vn * nx;
+      b.vy -= (1 + restitution) * vn * ny;
+    }
+    return true;
+  }
+  return false;
+}
+
+function collideSegment(b, ax, ay, bx, by, restitution, thickness) {
+  const ex = bx - ax, ey = by - ay;
+  const len2 = ex*ex + ey*ey;
+  if (len2 < 0.0001) return false;
+  let t = ((b.x - ax) * ex + (b.y - ay) * ey) / len2;
+  t = Math.max(0, Math.min(1, t));
+  const px = ax + ex * t, py = ay + ey * t;
+  const dx = b.x - px, dy = b.y - py;
+  const d  = Math.hypot(dx, dy);
+  const minD = BALL_R + thickness;
+  if (d < minD && d > 0.0001) {
+    const nx = dx / d, ny = dy / d;
+    b.x += nx * (minD - d);
+    b.y += ny * (minD - d);
+    const vn = b.vx * nx + b.vy * ny;
+    if (vn < 0) {
+      b.vx -= (1 + restitution) * vn * nx;
+      b.vy -= (1 + restitution) * vn * ny;
+    }
+    return true;
+  }
+  return false;
+}
+
+// 動くフリッパーとの衝突(side: +1=左, -1=右)
+function collideFlipper(b, pivot, angle, omega, side) {
+  const tipX = pivot.x + side * Math.cos(angle) * FLIPPER_LEN;
+  const tipY = pivot.y +        Math.sin(angle) * FLIPPER_LEN;
+  const ex = tipX - pivot.x, ey = tipY - pivot.y;
+  const len2 = ex*ex + ey*ey;
+  let t = ((b.x - pivot.x) * ex + (b.y - pivot.y) * ey) / len2;
+  t = Math.max(0, Math.min(1, t));
+  const px = pivot.x + ex * t, py = pivot.y + ey * t;
+  const dx = b.x - px, dy = b.y - py;
+  const d  = Math.hypot(dx, dy);
+  const minD = BALL_R + FLIPPER_THICK / 2;
+  if (d < minD && d > 0.0001) {
+    const nx = dx / d, ny = dy / d;
+    b.x += nx * (minD - d);
+    b.y += ny * (minD - d);
+    // 接触点の速度 = 角度を a と置いた時の (px, py) の a 微分 × ω
+    //   px = pivot.x + side * L * cos(a) * t
+    //   py = pivot.y +        L * sin(a) * t
+    //   dpx/da = -side * L * sin(a) * t
+    //   dpy/da = +       L * cos(a) * t
+    const ptVx = -side * FLIPPER_LEN * Math.sin(angle) * t * omega;
+    const ptVy =         FLIPPER_LEN * Math.cos(angle) * t * omega;
+    const relVx = b.vx - ptVx;
+    const relVy = b.vy - ptVy;
+    const vn = relVx * nx + relVy * ny;
+    if (vn < 0) {
+      const j = -(1 + FLIPPER_RESTITUTION) * vn;
+      b.vx += j * nx;
+      b.vy += j * ny;
+      // 振り上げ中の押し出し
+      if (omega < -0.05) {  // 上振り(ACTIVE 方向)
+        b.vx += ptVx * 0.6;
+        b.vy += ptVy * 0.6;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// ---------- スロット ----------
+// 抽選結果を先に決め、その値に向けてリールを止める。停止順は左→右→中。
+function triggerSlotSpin() {
+  if (slotState !== "idle") return;
+  slotState = "spinning";
+  slotReachActive = false;
+  slotReachTimer = 0;
+
+  const winProb       = kakuhenActive ? 0.50 : 0.10;  // 通常 1/10、確変 1/2
+  const reachFailProb = 0.15;                         // ハズレ REACH の確率
+  const r = Math.random();
+  let f0, f1, f2;
+  if (r < winProb) {
+    // 当たり: 全部同じ
+    const v = Math.floor(Math.random() * 10);
+    f0 = f1 = f2 = v;
+  } else if (r < winProb + reachFailProb) {
+    // REACH ハズレ: 左右一致、中だけ違う
+    const v = Math.floor(Math.random() * 10);
+    let bad;
+    do { bad = Math.floor(Math.random() * 10); } while (bad === v);
+    f0 = v; f2 = v; f1 = bad;
+  } else {
+    // 通常ハズレ: 左右が違う(REACH にしない)
+    do {
+      f0 = Math.floor(Math.random() * 10);
+      f1 = Math.floor(Math.random() * 10);
+      f2 = Math.floor(Math.random() * 10);
+    } while (f0 === f2);
+  }
+
+  slotReels[0].finalNum = f0;
+  slotReels[1].finalNum = f1;
+  slotReels[2].finalNum = f2;
+
+  // 停止順 [左,右,中] に対応する spinFrames を割り当て
+  for (let order = 0; order < 3; order++) {
+    const idx = SLOT_STOP_ORDER[order];
+    slotReels[idx].spinFrames = SLOT_STOP_FRAMES[order];
+  }
+}
+
+function updateSlots() {
+  if (slotState === "spinning") {
+    let allDone = true;
+    for (let i = 0; i < slotReels.length; i++) {
+      const r = slotReels[i];
+      if (r.spinFrames > 0) {
+        // REACH 中の中央リールはゆっくりカチカチ(数字の切替も遅く)
+        const slow = (i === 1 && slotReachActive);
+        const tickEvery = slow ? 8 : 4;
+        if (!slow || r.spinFrames % 3 === 0) r.num = Math.floor(Math.random() * 10);
+        if (r.spinFrames % tickEvery === 0) playSlotTick(i);
+        r.spinFrames--;
+        if (r.spinFrames === 0) {
+          r.num = r.finalNum;
+          playSlotStop(i);
+          // 2 つ目が止まった瞬間に REACH 判定
+          const stoppedCount = slotReels.reduce((s, rr) => s + (rr.spinFrames === 0 ? 1 : 0), 0);
+          if (stoppedCount === 2 && slotReels[0].num === slotReels[2].num) {
+            slotReachActive = true;
+            slotReachTimer = 0;
+            slotReels[1].spinFrames += 80;   // 焦らし: 中央を 80 フレーム延長
+            playReach();
+          }
+        } else {
+          allDone = false;
+        }
+      }
+    }
+    if (slotReachActive) slotReachTimer++;
+    if (allDone) {
+      const a = slotReels[0].num, b = slotReels[1].num, c = slotReels[2].num;
+      if (a === b && b === c) {
+        const isSeven = a === 7;
+        const bonus = isSeven ? 10000 : 5000;
+        score += bonus;
+        slotMatchValue = a;
+        slotMatchTimer = 180;
+        slotMatchScreenFlash = 36;
+        slotState = "matched";
+        playJackpot(isSeven);
+        spawnSlotParticles(a);
+        addScorePopup(SLOT_X + SLOT_TOTAL_W / 2, SLOT_Y + SLOT_REEL_H + 8, bonus, "#fff4b0");
+        // 7 揃い (SUPER JACKPOT) はレアキャラ召喚条件
+        if (isSeven) spawnRareChar("slot_777");
+
+        // 任意のジャックポットで左キックバックを 8 秒間開放 (ロック受付)
+        startKickbackArmFromJackpot();
+
+        // 確率変動判定: 奇数 → 確変開始/継続、偶数 → 確変終了
+        if (a % 2 === 1) {
+          if (!kakuhenActive) {
+            playKakuhenStart();
+            addScorePopup(W / 2, SLOT_Y + SLOT_REEL_H + 36, "確変START!", "#ff5577");
+          } else {
+            addScorePopup(W / 2, SLOT_Y + SLOT_REEL_H + 36, "確変継続!", "#ff8aa0");
+          }
+          kakuhenActive = true;
+        } else {
+          if (kakuhenActive) {
+            addScorePopup(W / 2, SLOT_Y + SLOT_REEL_H + 36, "確変END", "#9aa0c8");
+          }
+          kakuhenActive = false;
+        }
+      } else {
+        slotState = "idle";
+        slotReachActive = false;
+      }
+    }
+  } else if (slotState === "matched") {
+    slotMatchTimer--;
+    if (slotMatchTimer <= 0) {
+      slotState = "idle";
+      slotReachActive = false;
+    }
+  }
+  if (slotMatchScreenFlash > 0) slotMatchScreenFlash--;
+  updateSlotParticles();
+}
+
+function updateScorePopups() {
+  for (let i = scorePopups.length - 1; i >= 0; i--) {
+    const sp = scorePopups[i];
+    sp.life--;
+    sp.y -= 0.6;
+    if (sp.life <= 0) scorePopups.splice(i, 1);
+  }
+}
+
+function updateSpinnersAndDrops() {
+  // スピナー: 回転を減衰
+  for (const sp of spinners) {
+    sp.angle += sp.omega;
+    sp.omega *= 0.93;
+    if (sp.flash > 0) sp.flash--;
+  }
+  // ドロップターゲット: フラッシュ減衰
+  for (const dt of dropTargets) {
+    if (dt.flash > 0) dt.flash--;
+  }
+  // HOT モード残時間
+  if (dropHotFrames > 0) dropHotFrames--;
+  // キックバック残光
+  if (kickbackFlash > 0) kickbackFlash--;
+  // レアキャラ
+  updateRareChar();
+}
+
+// ---------- 1球の物理ステップ ----------
+// 戻り値: "alive" | "drain" | "lock"
+//   "alive" = まだプレイ中
+//   "drain" = 中央ドレインから落下した (呼び元で残機/マルチボール処理)
+//   "lock"  = 左キックバックレーン底に到達 + ロック条件成立 (呼び元で保持処理)
+function simulateBall(b) {
+  // 重力 + 速度減衰
+  b.vy += GRAVITY;
+  b.vx *= FRICTION;
+  b.vy *= FRICTION;
+  clampSpeed(b);
+
+  // サブステップ
+  const steps = Math.max(1, Math.ceil(Math.hypot(b.vx, b.vy) / (BALL_R * 0.5)));
+  const dvx = b.vx / steps, dvy = b.vy / steps;
+  for (let s = 0; s < steps; s++) {
+    b.x += dvx;
+    b.y += dvy;
+
+    // --- 外壁: 上半円 ---
+    if (b.y < TOP_CY) {
+      const dx = b.x - TOP_CX, dy = b.y - TOP_CY;
+      const d = Math.hypot(dx, dy);
+      const innerR = TOP_R - BALL_R;
+      if (d > innerR) {
+        const nx = dx / d, ny = dy / d;
+        b.x = TOP_CX + nx * innerR;
+        b.y = TOP_CY + ny * innerR;
+        const vn = b.vx * nx + b.vy * ny;
+        if (vn > 0) {
+          b.vx -= (1 + WALL_RESTITUTION) * vn * nx;
+          b.vy -= (1 + WALL_RESTITUTION) * vn * ny;
+        }
+      }
+    } else {
+      if (b.x - BALL_R < WALL) {
+        b.x = WALL + BALL_R;
+        if (b.vx < 0) b.vx = -b.vx * WALL_RESTITUTION;
+      }
+      if (b.x + BALL_R > W - WALL) {
+        b.x = W - WALL - BALL_R;
+        if (b.vx > 0) b.vx = -b.vx * WALL_RESTITUTION;
+      }
+    }
+
+    // --- 右(プランジャー)レーン仕切り(下半分のみ実体) ---
+    if (b.y > LANE_GATE_TOP_Y) {
+      if (b.x + BALL_R > PLUNGER_X && b.x < PLUNGER_X) {
+        b.x = PLUNGER_X - BALL_R;
+        if (b.vx > 0) b.vx = -b.vx * WALL_RESTITUTION;
+      }
+      if (b.x - BALL_R < PLUNGER_X && b.x > PLUNGER_X) {
+        b.x = PLUNGER_X + BALL_R;
+        if (b.vx < 0) b.vx = -b.vx * WALL_RESTITUTION;
+      }
+    }
+
+    // --- 左(キックバック)レーン仕切り(下半分のみ実体) ---
+    if (b.y > LANE_GATE_TOP_Y) {
+      if (b.x - BALL_R < LEFT_LANE_X && b.x > LEFT_LANE_X) {
+        b.x = LEFT_LANE_X + BALL_R;
+        if (b.vx < 0) b.vx = -b.vx * WALL_RESTITUTION;
+      }
+      if (b.x + BALL_R > LEFT_LANE_X && b.x < LEFT_LANE_X) {
+        b.x = LEFT_LANE_X - BALL_R;
+        if (b.vx > 0) b.vx = -b.vx * WALL_RESTITUTION;
+      }
+    }
+
+    // --- 右レーン頂部の一方通行ゲート (常時) ---
+    if (b.x > PLUNGER_X && b.vy > 0
+        && b.y - BALL_R < LANE_GATE_TOP_Y
+        && b.y + BALL_R > LANE_GATE_TOP_Y) {
+      b.y = LANE_GATE_TOP_Y - BALL_R;
+      b.vy = -b.vy * WALL_RESTITUTION;
+    }
+    // --- 左レーン頂部のゲート ---
+    // 通常は下方向進入を弾く一方通行。kickbackArmedFrames > 0 の間だけ
+    // 開放され、上から球が左レーンへ流れ込めるようにする (= ロックチャンス)。
+    if (kickbackArmedFrames === 0
+        && b.x < LEFT_LANE_X && b.vy > 0
+        && b.y - BALL_R < LANE_GATE_TOP_Y
+        && b.y + BALL_R > LANE_GATE_TOP_Y) {
+      b.y = LANE_GATE_TOP_Y - BALL_R;
+      b.vy = -b.vy * WALL_RESTITUTION;
+    }
+
+    // --- 底: 右レーンは水平床、左レーンはキックバック or ロック ---
+    if (b.y + BALL_R > H - WALL && b.x > PLUNGER_X) {
+      b.y = H - WALL - BALL_R;
+      if (b.vy > 0) b.vy = -b.vy * WALL_RESTITUTION;
+    }
+    if (b.y + BALL_R > H - WALL - 4 && b.x < LEFT_LANE_X) {
+      // ロック条件: 装填中 & 上限未到達 & マルチボール非アクティブ
+      if (kickbackArmedFrames > 0 && lockProgress < LOCK_TARGET && !multiballActive) {
+        return "lock";
+      }
+      // 通常キックバック (打ち返し)
+      b.y = H - WALL - BALL_R;
+      b.vy = -(16 + Math.random() * 4);
+      b.vx = (Math.random() - 0.5) * 2;
+      score += 250;
+      addScorePopup(LEFT_LANE_BALL_X, H - WALL - 30, 250, "#7cffb2");
+      playPlunger();
+      kickbackFlash = 18;
+    }
+
+    // --- バンパー (中央上 [index 0] はボス出現中はスキップ) ---
+    for (let bi = 0; bi < bumpers.length; bi++) {
+      const bp = bumpers[bi];
+      if (bi === 0 && boss && boss.alive && !boss.escaping) continue;
+      if (collideCircle(b, bp.x, bp.y, bp.r, BUMPER_RESTITUTION)) {
+        score += bp.score;
+        bp.flash = 8;
+        addScorePopup(bp.x, bp.y - bp.r - 4, bp.score, bp.color);
+        playBumper(bp.score);
+      }
+    }
+
+    // --- ボス衝突 ---
+    if (boss && boss.alive && !boss.escaping) {
+      if (collideCircle(b, boss.x, boss.y, BOSS_R, 1.5)) {
+        boss.hp--;
+        boss.hitFlash = 12;
+        score += BOSS_HIT_BONUS;
+        addScorePopup(boss.x, boss.y - BOSS_R - 6, BOSS_HIT_BONUS, "#ff5577");
+        playBossHit();
+        if (boss.hp <= 0) bossDefeat();
+      }
+    }
+
+    // --- スロット ---
+    if (collideRect(b, SLOT_X - SLOT_FRAME_PAD, SLOT_Y - SLOT_FRAME_PAD,
+                          SLOT_TOTAL_W + SLOT_FRAME_PAD * 2,
+                          SLOT_REEL_H + SLOT_FRAME_PAD * 2,
+                          1.05)) {
+      if (slotState === "idle") {
+        score += 50;
+        addScorePopup(SLOT_X + SLOT_TOTAL_W / 2, SLOT_Y - 8, 50, "#9ec5ff");
+        triggerSlotSpin();
+      }
+    }
+
+    // --- スリングショット ---
+    for (const sl of slingshots) {
+      if (collideSegment(b, sl.ax, sl.ay, sl.bx, sl.by, 1.1, 6)) {
+        score += 25;
+        sl.flash = 6;
+        addScorePopup((sl.ax + sl.bx) / 2, (sl.ay + sl.by) / 2 - 6, 25, sl.color);
+        playSling();
+      }
+    }
+
+    // --- ドロップターゲット ---
+    for (const dt of dropTargets) {
+      if (dt.down) continue;
+      if (collideRect(b, dt.x, dt.y, dt.w, dt.h, 0.85)) {
+        dt.down = true;
+        dt.flash = 14;
+        const pts = 100 * (dropHotFrames > 0 ? 2 : 1);
+        score += pts;
+        addScorePopup(dt.x + dt.w / 2, dt.y - 6, pts, dropHotFrames > 0 ? DROP_COLOR_BONUS : DROP_COLOR_NORMAL);
+        playBumper(pts);
+        const col = dropTargets.filter(d => d.side === dt.side);
+        if (col.every(d => d.down)) {
+          score += 1500;
+          addScorePopup(dt.x + dt.w / 2, dt.y - 28, 1500, "#ffd166");
+          playDropClear();
+          const allDown = dropTargets.every(d => d.down);
+          if (allDown) {
+            score += 3000;
+            dropHotFrames = DROP_HOT_FRAMES;
+            addScorePopup(W / 2, 220, "ALL DROP +3000!", "#ff5577");
+            playDropAllClear();
+            dropTargets.forEach(d => { d.down = false; d.flash = 10; });
+            spawnRareChar("drop_all");
+          } else {
+            col.forEach(d => { d.down = false; d.flash = 8; });
+          }
+        }
+      }
+    }
+
+    // --- レアキャラ ---
+    if (rareChar) {
+      if (collideCircle(b, rareChar.x, rareChar.y, RARE_RADIUS, 1.4)) {
+        const pts = rareChar.bonus;
+        score += pts;
+        addScorePopup(rareChar.x, rareChar.y - 28, pts, rareChar.color);
+        addScorePopup(W / 2, H / 2, "RARE HIT!", rareChar.color);
+        playRareHit();
+        slotMatchScreenFlash = 50;
+        spawnSlotParticles(7);
+        rareChar = null;
+        nextRareTimer = rollNextRareTimer();
+      }
+    }
+
+    // --- スピナー (球ごとに前フレーム内側状態を保持して連続加点を防ぐ) ---
+    if (!b._spinIn) b._spinIn = [false, false];
+    for (let si = 0; si < spinners.length; si++) {
+      const sp = spinners[si];
+      const dx = b.x - sp.x;
+      const dy = b.y - sp.y;
+      const inside = Math.abs(dx) < BALL_R + 4 && Math.abs(dy) < sp.h / 2 + BALL_R;
+      if (inside && !b._spinIn[si]) {
+        b._spinIn[si] = true;
+        sp.omega = Math.max(sp.omega, 0.55) + Math.min(0.4, Math.abs(b.vy) * 0.04);
+        sp.flash = 12;
+        const pts = sp.score * (dropHotFrames > 0 ? 2 : 1);
+        score += pts;
+        addScorePopup(sp.x, sp.y - 22, pts, sp.color);
+        playSlotTick(0);
+      }
+      if (!inside) b._spinIn[si] = false;
+    }
+
+    // --- サイドブロック / ボトムスロープ ---
+    for (const sb of sideBlocks) {
+      collideSegment(b, sb.ax, sb.ay, sb.bx, sb.by, WALL_RESTITUTION, 4);
+    }
+    for (const bs of bottomSlopes) {
+      collideSegment(b, bs.ax, bs.ay, bs.bx, bs.by, WALL_RESTITUTION, 4);
+    }
+
+    // --- フリッパー ---
+    collideFlipper(b, LEFT_PIVOT,  leftAngle,  leftOmega,  +1);
+    collideFlipper(b, RIGHT_PIVOT, rightAngle, rightOmega, -1);
+
+    // --- 落下判定 ---
+    if (b.y - BALL_R > H - WALL + 4) {
+      return "drain";
+    }
+  }
+  return "alive";
+}
+
+// ---------- 更新 ----------
+function update() {
+  frameCount++;
+  updateSlots();
+  updateScorePopups();
+  updateSpinnersAndDrops();
+  updateKickbackArmTimer();
+  updateBoss();
+  updateMultiballLaunches();
+  if (multiballBanner > 0) multiballBanner--;
+  if (gameOver) return;
+
+  // フリッパー角更新
+  const prevL = leftAngle, prevR = rightAngle;
+  const target = (held) => held ? ACTIVE_ANGLE : REST_ANGLE;
+  const targetL = target(leftHeld);
+  const targetR = target(rightHeld);
+  if (leftAngle  > targetL) leftAngle  = Math.max(targetL, leftAngle  - FLIPPER_OMEGA);
+  else                       leftAngle  = Math.min(targetL, leftAngle  + FLIPPER_OMEGA);
+  if (rightAngle > targetR) rightAngle = Math.max(targetR, rightAngle - FLIPPER_OMEGA);
+  else                       rightAngle = Math.min(targetR, rightAngle + FLIPPER_OMEGA);
+  leftOmega  = leftAngle  - prevL;
+  rightOmega = rightAngle - prevR;
+
+  // プランジャー
+  if (plungerHolding && onPlunger) {
+    plungerCharge = Math.min(1, plungerCharge + 0.022);
+    plungerBallY  = PLUNGER_REST_Y + plungerCharge * PLUNGER_MAX_DY;
+  }
+
+  // 主球
+  if (ball) {
+    const r = simulateBall(ball);
+    if (r === "drain")      handleBallDrain(ball, true);
+    else if (r === "lock")  handleBallLock(ball, true);
+  }
+  // 追加球 (マルチボール用)
+  for (let i = extraBalls.length - 1; i >= 0; i--) {
+    const r = simulateBall(extraBalls[i]);
+    if (r === "drain") {
+      handleBallDrain(extraBalls[i], false);
+      extraBalls.splice(i, 1);
+    } else if (r === "lock") {
+      // マルチボール中はロックされない仕様だが、念のため通常キックバック扱いで継続
+      const eb = extraBalls[i];
+      eb.y = H - WALL - BALL_R;
+      eb.vy = -(16 + Math.random() * 4);
+      eb.vx = (Math.random() - 0.5) * 2;
+    }
+  }
+
+  // マルチボール終了判定 (球が 1 個以下になったら通常へ)
+  checkMultiballEnd();
+}
+
+// ---------- 7-segment LED 風 数字 ----------
+// セグメント並び: a(上) b(右上) c(右下) d(下) e(左下) f(左上) g(中央)
+const SEG_PATTERNS = [
+  [1,1,1,1,1,1,0], // 0
+  [0,1,1,0,0,0,0], // 1
+  [1,1,0,1,1,0,1], // 2
+  [1,1,1,1,0,0,1], // 3
+  [0,1,1,0,0,1,1], // 4
+  [1,0,1,1,0,1,1], // 5
+  [1,0,1,1,1,1,1], // 6
+  [1,1,1,0,0,0,0], // 7
+  [1,1,1,1,1,1,1], // 8
+  [1,1,1,1,0,1,1], // 9
+];
+function draw7Seg(x, y, w, h, digit, color, glow) {
+  const t = Math.max(2, Math.floor(h * 0.13));
+  const pat = SEG_PATTERNS[digit] || SEG_PATTERNS[0];
+  const segs = [
+    [x + t,     y,           x + w - t, y          ], // a
+    [x + w,     y + t,       x + w,     y + h/2 - t/2], // b
+    [x + w,     y + h/2+t/2, x + w,     y + h - t  ], // c
+    [x + t,     y + h,       x + w - t, y + h      ], // d
+    [x,         y + h/2+t/2, x,         y + h - t  ], // e
+    [x,         y + t,       x,         y + h/2-t/2], // f
+    [x + t,     y + h/2,     x + w - t, y + h/2    ], // g
+  ];
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineWidth = t;
+  // 消灯セグメント (うっすら筐体に焼き込まれたように見せる)
+  ctx.strokeStyle = "rgba(255,255,255,0.05)";
+  for (let i = 0; i < 7; i++) {
+    if (pat[i]) continue;
+    ctx.beginPath();
+    ctx.moveTo(segs[i][0], segs[i][1]);
+    ctx.lineTo(segs[i][2], segs[i][3]);
+    ctx.stroke();
+  }
+  // 点灯セグメント (発光)
+  if (glow) { ctx.shadowColor = color; ctx.shadowBlur = glow; }
+  ctx.strokeStyle = color;
+  for (let i = 0; i < 7; i++) {
+    if (!pat[i]) continue;
+    ctx.beginPath();
+    ctx.moveTo(segs[i][0], segs[i][1]);
+    ctx.lineTo(segs[i][2], segs[i][3]);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function draw7SegNumber(x, y, dw, dh, gap, value, digits, color, glow) {
+  const s = String(Math.max(0, value | 0)).padStart(digits, "0");
+  for (let i = 0; i < digits; i++) {
+    const d = parseInt(s[i], 10);
+    if (isNaN(d)) continue;
+    draw7Seg(x + i * (dw + gap), y, dw, dh, d, color, glow);
+  }
+}
+
+// ---------- 描画 ----------
+function drawTable() {
+  ctx.save();
+  ctx.fillStyle = "#101633";
+  ctx.beginPath();
+  ctx.moveTo(WALL, TOP_CY);
+  ctx.arc(TOP_CX, TOP_CY, TOP_R, Math.PI, 0, false);
+  ctx.lineTo(W - WALL, H - WALL);
+  ctx.lineTo(WALL, H - WALL);
+  ctx.closePath();
+  ctx.fill();
+
+  const g = ctx.createRadialGradient(W/2, H*0.4, 50, W/2, H*0.6, H*0.7);
+  g.addColorStop(0, "rgba(120,140,255,0.10)");
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = g;
+  ctx.fill();
+
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = "#3d4276";
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawPlungerLane() {
+  ctx.save();
+  // 仕切り(上端から下まで)
+  ctx.strokeStyle = "#4a4f80";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(PLUNGER_X, LANE_GATE_TOP_Y);
+  ctx.lineTo(PLUNGER_X, H - WALL);
+  ctx.stroke();
+
+  // レーン頂部の一方通行ゲート(下方向のみ阻止) — 矢印で UP-only を示す
+  ctx.strokeStyle = "rgba(120, 200, 255, 0.55)";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([6, 4]);
+  ctx.beginPath();
+  ctx.moveTo(PLUNGER_X + 1, LANE_GATE_TOP_Y);
+  ctx.lineTo(W - WALL,    LANE_GATE_TOP_Y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // 上向き矢印
+  ctx.fillStyle = "rgba(120, 200, 255, 0.8)";
+  const ax = (PLUNGER_X + W - WALL) / 2;
+  const ay = LANE_GATE_TOP_Y;
+  ctx.beginPath();
+  ctx.moveTo(ax,     ay - 8);
+  ctx.lineTo(ax - 5, ay - 1);
+  ctx.lineTo(ax + 5, ay - 1);
+  ctx.closePath();
+  ctx.fill();
+
+  // レーン背景
+  ctx.fillStyle = "rgba(255,255,255,0.03)";
+  ctx.fillRect(PLUNGER_X + 2, LANE_GATE_TOP_Y, PLUNGER_LANE_W - 4, H - WALL - LANE_GATE_TOP_Y);
+
+  // プランジャー本体(チャージで縮む)
+  const px = PLUNGER_BALL_X;
+  const headY = plungerBallY + BALL_R;
+  const baseY = H - WALL;
+  ctx.strokeStyle = "#aab0e0";
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(px, headY);
+  ctx.lineTo(px, baseY);
+  ctx.stroke();
+  ctx.fillStyle = "#dfe2ff";
+  ctx.beginPath();
+  ctx.arc(px, headY, 8, 0, Math.PI * 2);
+  ctx.fill();
+
+  // チャージインジケータ
+  ctx.fillStyle = "rgba(255,255,255,0.10)";
+  ctx.fillRect(PLUNGER_X + 4, H - 110, 4, 80);
+  ctx.fillStyle = plungerCharge > 0.12 ? "#ffd166" : "#888";
+  ctx.fillRect(PLUNGER_X + 4, H - 30 - plungerCharge * 80, 4, plungerCharge * 80);
+  ctx.restore();
+}
+
+function drawLeftLane() {
+  ctx.save();
+  // 仕切り
+  ctx.strokeStyle = "#4a4f80";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(LEFT_LANE_X, LANE_GATE_TOP_Y);
+  ctx.lineTo(LEFT_LANE_X, H - WALL);
+  ctx.stroke();
+
+  // レーン頂部のゲート: armed 中は OPEN 表示 (緑色 + 下向き矢印)、通常時は UP-only
+  const armed = kickbackArmedFrames > 0;
+  if (armed) {
+    // 開放中: パルスする緑のライン + 下向き矢印 + OPEN! ラベル
+    const t = frameCount;
+    const pulse = 0.55 + 0.45 * Math.sin(t * 0.25);
+    ctx.strokeStyle = `rgba(124, 255, 178, ${pulse})`;
+    ctx.lineWidth = 3;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(WALL,           LANE_GATE_TOP_Y);
+    ctx.lineTo(LEFT_LANE_X - 1, LANE_GATE_TOP_Y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // 下向き矢印 (進入歓迎)
+    ctx.fillStyle = `rgba(124, 255, 178, ${pulse})`;
+    const gax = (WALL + LEFT_LANE_X) / 2;
+    const gay = LANE_GATE_TOP_Y;
+    ctx.beginPath();
+    ctx.moveTo(gax,     gay + 9);
+    ctx.lineTo(gax - 5, gay + 2);
+    ctx.lineTo(gax + 5, gay + 2);
+    ctx.closePath();
+    ctx.fill();
+    // OPEN! ラベル + 残り時間バー
+    ctx.font = "bold 9px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#7cffb2";
+    ctx.shadowColor = "#7cffb2";
+    ctx.shadowBlur = 8;
+    ctx.fillText("OPEN!", gax, LANE_GATE_TOP_Y - 14);
+    ctx.shadowBlur = 0;
+    // 残時間ゲージ (薄い)
+    const barW = 28;
+    const barX = gax - barW / 2;
+    const barY = LANE_GATE_TOP_Y - 22;
+    ctx.fillStyle = "rgba(0,0,0,0.5)";
+    ctx.fillRect(barX, barY, barW, 2);
+    ctx.fillStyle = "#7cffb2";
+    ctx.fillRect(barX, barY, barW * (kickbackArmedFrames / KICKBACK_ARM_FRAMES), 2);
+  } else {
+    ctx.strokeStyle = "rgba(120, 200, 255, 0.55)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(WALL,           LANE_GATE_TOP_Y);
+    ctx.lineTo(LEFT_LANE_X - 1, LANE_GATE_TOP_Y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(120, 200, 255, 0.8)";
+    const gax = (WALL + LEFT_LANE_X) / 2;
+    const gay = LANE_GATE_TOP_Y;
+    ctx.beginPath();
+    ctx.moveTo(gax,     gay - 8);
+    ctx.lineTo(gax - 5, gay - 1);
+    ctx.lineTo(gax + 5, gay - 1);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // レーン背景
+  ctx.fillStyle = "rgba(255,255,255,0.03)";
+  ctx.fillRect(WALL + 2, LANE_GATE_TOP_Y, PLUNGER_LANE_W - 4, H - WALL - LANE_GATE_TOP_Y);
+
+  // キックバックの矢印群 (上向き) — 左レーンが「打ち上げ」専用であることを示す
+  const flashAlpha = kickbackFlash > 0 ? (kickbackFlash / 18) : 0.45;
+  const hue = (frameCount * 3) % 360;
+  ctx.strokeStyle = kickbackFlash > 0
+    ? `hsl(${hue}, 100%, 70%)`
+    : `rgba(124, 255, 178, ${flashAlpha})`;
+  ctx.fillStyle = ctx.strokeStyle;
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 3; i++) {
+    const ay = H - WALL - 60 - i * 50;
+    const ax = LEFT_LANE_BALL_X;
+    ctx.beginPath();
+    ctx.moveTo(ax,     ay - 8);
+    ctx.lineTo(ax - 6, ay);
+    ctx.lineTo(ax + 6, ay);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // KICK ラベル (底)
+  ctx.font = "bold 9px ui-monospace, Menlo, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = kickbackFlash > 0 ? "#fff" : "rgba(124, 255, 178, 0.85)";
+  ctx.fillText("KICK", LEFT_LANE_BALL_X, H - WALL - 12);
+
+  // ロック数インジケータ ("LOCK 0/3" 等) — レーン頂部直下
+  ctx.font = "bold 10px ui-monospace, Menlo, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const lockColor = (lockProgress >= LOCK_TARGET) ? "#ff5577"
+                  : (lockProgress > 0 ? "#ffd166" : "rgba(255,255,255,0.45)");
+  ctx.fillStyle = lockColor;
+  if (lockProgress > 0 || armed) {
+    ctx.shadowColor = lockColor;
+    ctx.shadowBlur = 6;
+  }
+  ctx.fillText("LOCK " + lockProgress + "/" + LOCK_TARGET,
+               LEFT_LANE_BALL_X, LANE_GATE_TOP_Y + 16);
+  ctx.shadowBlur = 0;
+
+  // キックバック発動時のフラッシュ
+  if (kickbackFlash > 0) {
+    const a = kickbackFlash / 18;
+    ctx.fillStyle = `rgba(124, 255, 178, ${0.18 * a})`;
+    ctx.fillRect(WALL, LANE_GATE_TOP_Y, PLUNGER_LANE_W, H - WALL - LANE_GATE_TOP_Y);
+  }
+  // 保持中の球を描画 (レーン下部に積み上げ表示)
+  for (const lb of lockedBalls) {
+    // 影 + 本体 (drawBall を簡易化したもの)
+    ctx.fillStyle = "rgba(0,0,0,0.5)";
+    ctx.beginPath();
+    ctx.arc(lb.x + 2, lb.y + 3, BALL_R, 0, Math.PI * 2);
+    ctx.fill();
+    const g = ctx.createRadialGradient(lb.x - 3, lb.y - 3, 1, lb.x, lb.y, BALL_R);
+    g.addColorStop(0, "#fff");
+    g.addColorStop(0.5, "#ffd166");
+    g.addColorStop(1, "#553300");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(lb.x, lb.y, BALL_R, 0, Math.PI * 2);
+    ctx.fill();
+    // ロック表現 (枠)
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "#ffd166";
+    ctx.beginPath();
+    ctx.arc(lb.x, lb.y, BALL_R + 2, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawDropTargets() {
+  ctx.save();
+  for (const dt of dropTargets) {
+    const flash = dt.flash || 0;
+    if (dt.down) {
+      // 倒れている: 薄い枠線だけ表示してリセット待ちを示す
+      ctx.strokeStyle = "rgba(255, 209, 102, 0.15)";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.strokeRect(dt.x + 0.5, dt.y + 0.5, dt.w - 1, dt.h - 1);
+      ctx.setLineDash([]);
+      continue;
+    }
+    const baseColor = dropHotFrames > 0 ? DROP_COLOR_BONUS : DROP_COLOR_NORMAL;
+    // 影
+    ctx.fillStyle = "rgba(0,0,0,0.5)";
+    ctx.fillRect(dt.x + 2, dt.y + 3, dt.w, dt.h);
+    // 本体
+    const grad = ctx.createLinearGradient(dt.x, dt.y, dt.x, dt.y + dt.h);
+    grad.addColorStop(0, "#fff");
+    grad.addColorStop(0.5, baseColor);
+    grad.addColorStop(1, "#553300");
+    ctx.fillStyle = grad;
+    ctx.fillRect(dt.x, dt.y, dt.w, dt.h);
+    // 縁取り
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = flash > 0 ? "#fff" : "rgba(255,255,255,0.55)";
+    ctx.strokeRect(dt.x + 0.5, dt.y + 0.5, dt.w - 1, dt.h - 1);
+    if (flash > 0) {
+      ctx.shadowColor = baseColor;
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = baseColor;
+      ctx.fillRect(dt.x, dt.y, dt.w, dt.h);
+      ctx.shadowBlur = 0;
+    }
+  }
+  // HOT モード表示
+  if (dropHotFrames > 0) {
+    const t = frameCount;
+    ctx.font = "bold 11px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const pulse = 0.6 + 0.4 * Math.sin(t * 0.25);
+    ctx.shadowColor = "#ff5577";
+    ctx.shadowBlur = 14 * pulse;
+    ctx.fillStyle = "#ff5577";
+    ctx.fillText("★ HOT x2 ★", W / 2, 198);
+    ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+}
+
+function drawRareChar() {
+  if (!rareChar) return;
+  const r = rareChar;
+  const t = frameCount;
+  // 出現時の拡大アニメ
+  const spawnScale = r.spawnAnim > 0
+    ? 0.4 + 0.6 * (1 - r.spawnAnim / 24)
+    : 1.0;
+  // 残り時間でフェード + 鼓動
+  const lifeFrac = r.life / r.maxLife;
+  const fade = lifeFrac < 0.2 ? Math.max(0.25, lifeFrac / 0.2) : 1.0;
+  const heartbeat = 1 + 0.08 * Math.sin(t * 0.25);
+  const scale = spawnScale * heartbeat;
+  const baseR = RARE_RADIUS;
+
+  ctx.save();
+  ctx.globalAlpha = fade;
+  // 影
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  ctx.beginPath();
+  ctx.arc(r.x + 2, r.y + 4, baseR * scale, 0, Math.PI * 2);
+  ctx.fill();
+  // 外周の回転スパイク
+  ctx.strokeStyle = "#fff";
+  ctx.shadowColor = r.color;
+  ctx.shadowBlur = 16;
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 8; i++) {
+    const ang = (i / 8) * Math.PI * 2 + t * 0.05;
+    const r1 = (baseR - 2) * scale;
+    const r2 = (baseR + 8) * scale;
+    ctx.beginPath();
+    ctx.moveTo(r.x + Math.cos(ang) * r1, r.y + Math.sin(ang) * r1);
+    ctx.lineTo(r.x + Math.cos(ang) * r2, r.y + Math.sin(ang) * r2);
+    ctx.stroke();
+  }
+  // 本体 (放射グラデで光るボール)
+  const grad = ctx.createRadialGradient(r.x - 4, r.y - 4, 1, r.x, r.y, baseR * scale);
+  grad.addColorStop(0, "#fff");
+  grad.addColorStop(0.4, r.color);
+  grad.addColorStop(1, "#222");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(r.x, r.y, baseR * scale, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "#fff";
+  ctx.beginPath();
+  ctx.arc(r.x, r.y, baseR * scale, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // ラベル
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `bold ${Math.round(18 * scale)}px ui-monospace, Menlo, monospace`;
+  ctx.shadowColor = "rgba(0,0,0,0.6)";
+  ctx.shadowBlur = 4;
+  ctx.fillText(r.label, r.x, r.y);
+  ctx.shadowBlur = 0;
+
+  // 残り時間バー
+  const barW = 46;
+  const barX = r.x - barW / 2;
+  const barY = r.y + baseR + 10;
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.fillRect(barX, barY, barW, 4);
+  ctx.fillStyle = r.color;
+  ctx.fillRect(barX, barY, barW * lifeFrac, 4);
+  // 配点ラベル
+  ctx.font = "bold 9px ui-monospace, Menlo, monospace";
+  ctx.fillStyle = r.color;
+  ctx.fillText("+" + r.bonus, r.x, barY + 14);
+  ctx.restore();
+}
+
+function drawSpinners() {
+  ctx.save();
+  for (const sp of spinners) {
+    // 影
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.beginPath();
+    ctx.arc(sp.x + 2, sp.y + 3, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 軸 (縦線)
+    ctx.strokeStyle = "rgba(255,255,255,0.25)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(sp.x, sp.y - sp.h / 2);
+    ctx.lineTo(sp.x, sp.y + sp.h / 2);
+    ctx.stroke();
+
+    // 回転する羽根 (横向き楕円。横幅 = cos(angle) で 3D 回転を演出)
+    const widthFactor = Math.abs(Math.cos(sp.angle));
+    const halfW = 12 * widthFactor + 1.5;
+    const halfH = sp.h / 2 - 1;
+    ctx.shadowColor = sp.color;
+    ctx.shadowBlur = sp.flash > 0 ? 18 : 6;
+    const grad = ctx.createLinearGradient(sp.x - halfW, sp.y, sp.x + halfW, sp.y);
+    grad.addColorStop(0, "#3a2470");
+    grad.addColorStop(0.5, sp.color);
+    grad.addColorStop(1, "#3a2470");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(sp.x, sp.y, halfW, halfH, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = sp.flash > 0 ? "#fff" : "rgba(255,255,255,0.55)";
+    ctx.beginPath();
+    ctx.ellipse(sp.x, sp.y, halfW, halfH, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+}
+
+function drawBumpers() {
+  for (let bi = 0; bi < bumpers.length; bi++) {
+    const bp = bumpers[bi];
+    // 中央上バンパーはボス出現中は描画スキップ (ボスが視覚的に置き換える)
+    if (bi === 0 && boss && boss.alive && !boss.escaping) continue;
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.beginPath();
+    ctx.arc(bp.x + 2, bp.y + 4, bp.r, 0, Math.PI * 2);
+    ctx.fill();
+    const flash = bp.flash || 0;
+    const grad = ctx.createRadialGradient(bp.x - 6, bp.y - 6, 4, bp.x, bp.y, bp.r);
+    grad.addColorStop(0, "#fff");
+    grad.addColorStop(0.4, bp.color);
+    grad.addColorStop(1, "#222");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(bp.x, bp.y, bp.r + (flash > 0 ? 2 : 0), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = flash > 0 ? "#fff" : "rgba(255,255,255,0.4)";
+    ctx.stroke();
+    if (bp.flash) bp.flash--;
+    ctx.restore();
+  }
+}
+
+function drawSlingshots() {
+  for (const sl of slingshots) {
+    ctx.save();
+    ctx.lineWidth = 12;
+    ctx.lineCap = "round";
+    ctx.strokeStyle = sl.flash > 0 ? "#fff" : sl.color;
+    ctx.beginPath();
+    ctx.moveTo(sl.ax, sl.ay);
+    ctx.lineTo(sl.bx, sl.by);
+    ctx.stroke();
+    if (sl.flash) sl.flash--;
+    ctx.restore();
+  }
+}
+
+function drawFlipper(pivot, angle, side, color) {
+  const tipX = pivot.x + side * Math.cos(angle) * FLIPPER_LEN;
+  const tipY = pivot.y +        Math.sin(angle) * FLIPPER_LEN;
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineWidth = FLIPPER_THICK;
+  ctx.strokeStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(pivot.x, pivot.y);
+  ctx.lineTo(tipX, tipY);
+  ctx.stroke();
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.arc(pivot.x, pivot.y, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawSlot() {
+  const x = SLOT_X, y = SLOT_Y, w = SLOT_TOTAL_W, h = SLOT_REEL_H;
+  const matched = slotState === "matched";
+  const isSeven = matched && slotMatchValue === 7;
+  ctx.save();
+
+  // マッチ時の光彩
+  if (matched) {
+    const t = slotMatchTimer;
+    const pulse = 0.55 + 0.45 * Math.sin(t * 0.35);
+    const baseColor = isSeven ? "255, 100, 80" : (slotMatchValue % 2 === 1 ? "255, 120, 160" : "255, 215, 80");
+    ctx.shadowColor = `rgba(${baseColor}, ${pulse})`;
+    ctx.shadowBlur  = 50 + 30 * pulse;
+    ctx.strokeStyle = `rgba(${baseColor}, ${pulse})`;
+    ctx.lineWidth = 3;
+    const cxp = x + w / 2, cyp = y + h / 2;
+    const rays = isSeven ? 18 : 12;
+    for (let i = 0; i < rays; i++) {
+      const ang = (i / rays) * Math.PI * 2 + t * 0.05;
+      const r1 = 70 + 8 * pulse;
+      const r2 = 110 + 18 * pulse;
+      ctx.beginPath();
+      ctx.moveTo(cxp + Math.cos(ang) * r1, cyp + Math.sin(ang) * r1);
+      ctx.lineTo(cxp + Math.cos(ang) * r2, cyp + Math.sin(ang) * r2);
+      ctx.stroke();
+    }
+    // 二重リング
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cxp, cyp, 60 + 6 * pulse, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 確変中の常時グロー (虹色っぽく回す)
+  if (kakuhenActive && !matched) {
+    const k = frameCount * 2;
+    ctx.strokeStyle = `hsl(${k % 360}, 100%, 60%)`;
+    ctx.shadowColor = `hsl(${k % 360}, 100%, 60%)`;
+    ctx.shadowBlur = 18;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(x - SLOT_FRAME_PAD - 2, y - SLOT_FRAME_PAD - 2,
+                   w + SLOT_FRAME_PAD * 2 + 4, h + SLOT_FRAME_PAD * 2 + 4);
+    ctx.shadowBlur = 0;
+  }
+
+  // 筐体
+  ctx.shadowBlur = matched ? 30 : 0;
+  ctx.fillStyle = matched ? (isSeven ? "#3a0a05" : "#3a2a10") : "#1a1f3a";
+  ctx.fillRect(x - SLOT_FRAME_PAD, y - SLOT_FRAME_PAD,
+               w + SLOT_FRAME_PAD * 2, h + SLOT_FRAME_PAD * 2);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = matched ? (isSeven ? "#ff5577" : "#ffd166") : (kakuhenActive ? "#ff5577" : "#5c63a0");
+  ctx.strokeRect(x - SLOT_FRAME_PAD, y - SLOT_FRAME_PAD,
+                 w + SLOT_FRAME_PAD * 2, h + SLOT_FRAME_PAD * 2);
+  ctx.shadowBlur = 0;
+
+  // 各リール
+  const DIGIT_W = 22;
+  const DIGIT_H = 36;
+  const digitOffX = (SLOT_REEL_W - DIGIT_W) / 2;
+  const digitOffY = (SLOT_REEL_H - DIGIT_H) / 2;
+  slotReels.forEach((r, i) => {
+    const rx = x + i * (SLOT_REEL_W + SLOT_GAP);
+    const spinning = r.spinFrames > 0;
+    // リール背景 (LED 筐体っぽく黒 + 内側にうっすら光)
+    const reelBg = matched
+      ? (Math.floor(slotMatchTimer / 6) % 2 === 0 ? "#3a2400" : "#1a1100")
+      : "#06070f";
+    ctx.fillStyle = reelBg;
+    ctx.fillRect(rx, y, SLOT_REEL_W, h);
+    // 内側ハイライト
+    const ig = ctx.createLinearGradient(rx, y, rx, y + h);
+    ig.addColorStop(0, "rgba(255,255,255,0.10)");
+    ig.addColorStop(0.5, "rgba(255,255,255,0.0)");
+    ig.addColorStop(1, "rgba(0,0,0,0.5)");
+    ctx.fillStyle = ig;
+    ctx.fillRect(rx, y, SLOT_REEL_W, h);
+    // 縁
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = matched ? "#ffd166" : "#444a78";
+    ctx.strokeRect(rx + 0.5, y + 0.5, SLOT_REEL_W - 1, h - 1);
+
+    // 7-seg 数字
+    let color, glow;
+    if (matched) {
+      // パルスする金色
+      const pulse = 0.7 + 0.3 * Math.sin((slotMatchTimer + i * 8) * 0.4);
+      color = "#ffe066";
+      glow = 14 + 8 * pulse;
+    } else if (spinning) {
+      // 回転中はシアンが青寄りにフラッシュ
+      const f = (frameCount + i * 3) % 4 < 2;
+      color = f ? "#7ce0ff" : "#3aa6ff";
+      glow = 10;
+    } else {
+      color = "#42e2f5";
+      glow = 12;
+    }
+    draw7Seg(rx + digitOffX, y + digitOffY, DIGIT_W, DIGIT_H, r.num, color, glow);
+
+    // 回転中の縦シャー残像
+    if (spinning) {
+      ctx.save();
+      ctx.globalAlpha = 0.35;
+      const offset = ((frameCount * 14) % DIGIT_H) - DIGIT_H;
+      const prevDigit = (r.num + 9) % 10;
+      const nextDigit = (r.num + 1) % 10;
+      draw7Seg(rx + digitOffX, y + digitOffY + offset,           DIGIT_W, DIGIT_H, prevDigit, color, 0);
+      draw7Seg(rx + digitOffX, y + digitOffY + offset + DIGIT_H + 4, DIGIT_W, DIGIT_H, nextDigit, color, 0);
+      ctx.restore();
+    }
+  });
+
+  // REACH! 表示 (中央リールが回転中で左右が一致)
+  if (slotReachActive && slotReels[1].spinFrames > 0) {
+    const blink = Math.sin(slotReachTimer * 0.35);
+    const scale = 1.0 + 0.15 * (0.5 + 0.5 * blink);
+    ctx.save();
+    ctx.translate(x + w / 2, y + h + 30);
+    ctx.scale(scale, scale);
+    ctx.font = "bold 28px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.shadowColor = "#ff5577";
+    ctx.shadowBlur = 18 + 12 * blink;
+    ctx.fillStyle = "#ff5577";
+    ctx.fillText("REACH!", 0, 0);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 28px ui-monospace, Menlo, monospace";
+    ctx.fillText("REACH!", 0, 0);
+    ctx.restore();
+  }
+
+  // マッチ時の "JACKPOT" 文字 (7 揃いは特別表記)
+  if (matched) {
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    const pulse = 0.55 + 0.45 * Math.sin(slotMatchTimer * 0.35);
+    if (isSeven) {
+      ctx.font = "bold 22px ui-monospace, Menlo, monospace";
+      ctx.shadowColor = "#ff3355";
+      ctx.shadowBlur = 14 + 8 * pulse;
+      ctx.fillStyle = "#fff";
+      ctx.fillText("☆ SUPER JACKPOT ☆  +10000", x + w / 2, y + h + 22);
+    } else {
+      ctx.font = "bold 16px ui-monospace, Menlo, monospace";
+      ctx.shadowColor = (slotMatchValue % 2 === 1) ? "#ff5577" : "#ffd166";
+      ctx.shadowBlur = 10 + 6 * pulse;
+      ctx.fillStyle = "#fff";
+      ctx.fillText("JACKPOT!  +5000", x + w / 2, y + h + 22);
+    }
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawSlotMatchScreenFlash() {
+  if (slotMatchScreenFlash <= 0) return;
+  const a = slotMatchScreenFlash / 36 * 0.5;
+  ctx.save();
+  ctx.fillStyle = `rgba(255, 240, 200, ${a})`;
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+}
+
+function drawKakuhenBanner() {
+  if (!kakuhenActive) return;
+  // 上部に "確変中 FEVER!" を流れるように表示
+  ctx.save();
+  ctx.font = "bold 13px ui-monospace, Menlo, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const t = frameCount;
+  const pulse = 0.55 + 0.45 * Math.sin(t * 0.18);
+  const hue = (t * 4) % 360;
+  ctx.shadowColor = `hsl(${hue}, 100%, 60%)`;
+  ctx.shadowBlur = 16 * pulse;
+  ctx.fillStyle = `hsl(${hue}, 100%, 65%)`;
+  ctx.fillText("◆ 確変 FEVER ◆ 偶数で終了", W / 2, SLOT_Y - 16);
+  ctx.restore();
+}
+
+function drawSideBlocks() {
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineWidth = 8;
+  ctx.strokeStyle = "#3d4276";
+  for (const sb of sideBlocks) {
+    ctx.beginPath();
+    ctx.moveTo(sb.ax, sb.ay);
+    ctx.lineTo(sb.bx, sb.by);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBottomSlopes() {
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineWidth = 8;
+  ctx.strokeStyle = "#3d4276";
+  for (const bs of bottomSlopes) {
+    ctx.beginPath();
+    ctx.moveTo(bs.ax, bs.ay);
+    ctx.lineTo(bs.bx, bs.by);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawScorePopups() {
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const sp of scorePopups) {
+    const a = Math.min(1, sp.life / 30);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = sp.color;
+    ctx.shadowColor = "rgba(0,0,0,0.6)";
+    ctx.shadowBlur = 4;
+    if (typeof sp.value === "number") {
+      ctx.font = "bold 14px ui-monospace, Menlo, monospace";
+      ctx.fillText("+" + sp.value, sp.x, sp.y);
+    } else {
+      ctx.font = "bold 22px ui-monospace, Menlo, monospace";
+      ctx.fillText(String(sp.value), sp.x, sp.y);
+    }
+  }
+  ctx.restore();
+}
+
+function drawDrain() {
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,0.6)";
+  ctx.fillRect(DRAIN_X1, H - WALL, DRAIN_X2 - DRAIN_X1, WALL);
+  ctx.strokeStyle = "#ff5577";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(DRAIN_X1, H - WALL);
+  ctx.lineTo(DRAIN_X1, H - WALL + 6);
+  ctx.moveTo(DRAIN_X2, H - WALL);
+  ctx.lineTo(DRAIN_X2, H - WALL + 6);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawBall(x, y) {
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  ctx.beginPath();
+  ctx.arc(x + 2, y + 3, BALL_R, 0, Math.PI * 2);
+  ctx.fill();
+  const g = ctx.createRadialGradient(x - 3, y - 3, 1, x, y, BALL_R);
+  g.addColorStop(0, "#fff");
+  g.addColorStop(0.5, "#bbb");
+  g.addColorStop(1, "#444");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(x, y, BALL_R, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBoss() {
+  if (!boss) return;
+  const t = frameCount;
+  // 出現アニメ (スケール拡大)
+  const spawnScale = boss.spawnAnim > 0 ? 0.3 + 0.7 * (1 - boss.spawnAnim / 30) : 1.0;
+  // 死亡アニメ (フェード + スケール)
+  let deathFade = 1, deathScale = 1;
+  if (!boss.alive && boss.deathAnim > 0) {
+    deathFade  = boss.deathAnim / 60;
+    deathScale = 1 + (1 - deathFade) * 0.6;
+  }
+  // 逃走アニメ (フェード)
+  let escapeFade = 1;
+  if (boss.escaping) {
+    escapeFade = boss.escapeFrames / 60;
+  }
+  const heart = 1 + 0.06 * Math.sin(t * 0.18);
+  const scale = spawnScale * heart * deathScale;
+  const rr = BOSS_R * scale;
+
+  // 虹色のベース色 (フレームごとに hue が回る)
+  const hue = (t * 4) % 360;
+  const mainColor = `hsl(${hue}, 100%, 65%)`;
+  const accent    = `hsl(${(hue + 60)  % 360}, 100%, 70%)`;
+  const accent2   = `hsl(${(hue + 180) % 360}, 100%, 75%)`;
+
+  ctx.save();
+  ctx.globalAlpha = deathFade * escapeFade;
+  // 影
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.beginPath();
+  ctx.arc(boss.x + 3, boss.y + 5, rr, 0, Math.PI * 2);
+  ctx.fill();
+  // 外周のスパイク (回転、虹色)
+  ctx.shadowBlur = 18;
+  ctx.lineWidth = 2.5;
+  for (let i = 0; i < 12; i++) {
+    const sHue = (hue + i * 30) % 360;
+    ctx.strokeStyle = `hsl(${sHue}, 100%, 65%)`;
+    ctx.shadowColor = `hsl(${sHue}, 100%, 65%)`;
+    const ang = (i / 12) * Math.PI * 2 + t * 0.04;
+    const r1 = (BOSS_R - 2) * scale;
+    const r2 = (BOSS_R + 10) * scale;
+    ctx.beginPath();
+    ctx.moveTo(boss.x + Math.cos(ang) * r1, boss.y + Math.sin(ang) * r1);
+    ctx.lineTo(boss.x + Math.cos(ang) * r2, boss.y + Math.sin(ang) * r2);
+    ctx.stroke();
+  }
+  ctx.shadowBlur = 0;
+
+  // ===== 猫の顔本体 =====
+  const flashing = boss.hitFlash > 0;
+  const flashAlpha = flashing ? 0.6 : 1.0;
+
+  // 耳 (本体より先に描いて、頭で半分被せる)
+  // 左耳: (boss.x - rr*0.55, boss.y - rr*0.65) を頂点とする三角形
+  const earOuter = flashing ? "#fff" : mainColor;
+  const earInner = accent2;
+  ctx.shadowColor = mainColor;
+  ctx.shadowBlur = 12;
+  ctx.fillStyle = earOuter;
+  // 左耳
+  ctx.beginPath();
+  ctx.moveTo(boss.x - rr * 0.85, boss.y - rr * 0.20);
+  ctx.lineTo(boss.x - rr * 0.55, boss.y - rr * 1.20);
+  ctx.lineTo(boss.x - rr * 0.20, boss.y - rr * 0.55);
+  ctx.closePath();
+  ctx.fill();
+  // 右耳
+  ctx.beginPath();
+  ctx.moveTo(boss.x + rr * 0.85, boss.y - rr * 0.20);
+  ctx.lineTo(boss.x + rr * 0.55, boss.y - rr * 1.20);
+  ctx.lineTo(boss.x + rr * 0.20, boss.y - rr * 0.55);
+  ctx.closePath();
+  ctx.fill();
+  // 耳の内側 (ピンク〜虹色のアクセント)
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = earInner;
+  ctx.beginPath();
+  ctx.moveTo(boss.x - rr * 0.66, boss.y - rr * 0.32);
+  ctx.lineTo(boss.x - rr * 0.50, boss.y - rr * 0.95);
+  ctx.lineTo(boss.x - rr * 0.30, boss.y - rr * 0.55);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(boss.x + rr * 0.66, boss.y - rr * 0.32);
+  ctx.lineTo(boss.x + rr * 0.50, boss.y - rr * 0.95);
+  ctx.lineTo(boss.x + rr * 0.30, boss.y - rr * 0.55);
+  ctx.closePath();
+  ctx.fill();
+
+  // 頭本体 (虹色グラデ)
+  const grad = ctx.createRadialGradient(boss.x - 5, boss.y - 5, 1, boss.x, boss.y, rr);
+  if (flashing) {
+    grad.addColorStop(0, "#fff");
+    grad.addColorStop(0.5, "#fff");
+    grad.addColorStop(1, mainColor);
+  } else {
+    grad.addColorStop(0, "#ffffff");
+    grad.addColorStop(0.35, accent);
+    grad.addColorStop(1, mainColor);
+  }
+  ctx.shadowColor = mainColor;
+  ctx.shadowBlur = 16;
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(boss.x, boss.y, rr, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = flashing ? "#fff" : "rgba(255,255,255,0.85)";
+  ctx.stroke();
+
+  // 目 (大きな白い丸 + 黒い瞳孔)
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.arc(boss.x - rr * 0.32, boss.y - rr * 0.05, rr * 0.22, 0, Math.PI * 2);
+  ctx.arc(boss.x + rr * 0.32, boss.y - rr * 0.05, rr * 0.22, 0, Math.PI * 2);
+  ctx.fill();
+  // 瞳孔: 移動方向に少し寄せる + HP 低いと縦長 (緊張)
+  const pupilDx = Math.max(-2, Math.min(2, boss.vx * 1.0));
+  const pupilH = boss.hp <= 2 ? rr * 0.18 : rr * 0.13;
+  const pupilW = boss.hp <= 2 ? rr * 0.05 : rr * 0.10;
+  ctx.fillStyle = "#000";
+  ctx.beginPath();
+  ctx.ellipse(boss.x - rr * 0.32 + pupilDx, boss.y - rr * 0.05, pupilW, pupilH, 0, 0, Math.PI * 2);
+  ctx.ellipse(boss.x + rr * 0.32 + pupilDx, boss.y - rr * 0.05, pupilW, pupilH, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // ハイライト
+  ctx.fillStyle = "rgba(255,255,255,0.95)";
+  ctx.beginPath();
+  ctx.arc(boss.x - rr * 0.36 + pupilDx, boss.y - rr * 0.10, rr * 0.05, 0, Math.PI * 2);
+  ctx.arc(boss.x + rr * 0.28 + pupilDx, boss.y - rr * 0.10, rr * 0.05, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 鼻 (小さな逆三角形、虹色アクセント)
+  ctx.fillStyle = accent2;
+  ctx.beginPath();
+  ctx.moveTo(boss.x - rr * 0.10, boss.y + rr * 0.18);
+  ctx.lineTo(boss.x + rr * 0.10, boss.y + rr * 0.18);
+  ctx.lineTo(boss.x,             boss.y + rr * 0.30);
+  ctx.closePath();
+  ctx.fill();
+
+  // 口 (";"型): 鼻から下に短い縦線、二股に分かれる
+  ctx.strokeStyle = "rgba(0,0,0,0.85)";
+  ctx.lineWidth = 1.5;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(boss.x, boss.y + rr * 0.30);
+  ctx.lineTo(boss.x, boss.y + rr * 0.45);
+  // 左の弧
+  ctx.moveTo(boss.x, boss.y + rr * 0.45);
+  ctx.quadraticCurveTo(boss.x - rr * 0.10, boss.y + rr * 0.55, boss.x - rr * 0.18, boss.y + rr * 0.40);
+  // 右の弧
+  ctx.moveTo(boss.x, boss.y + rr * 0.45);
+  ctx.quadraticCurveTo(boss.x + rr * 0.10, boss.y + rr * 0.55, boss.x + rr * 0.18, boss.y + rr * 0.40);
+  ctx.stroke();
+
+  // ヒゲ (片側 3 本ずつ)
+  ctx.strokeStyle = "rgba(255,255,255,0.85)";
+  ctx.lineWidth = 1.2;
+  for (let i = 0; i < 3; i++) {
+    const yOff = (i - 1) * rr * 0.10 + rr * 0.18;
+    // 左
+    ctx.beginPath();
+    ctx.moveTo(boss.x - rr * 0.20, boss.y + yOff);
+    ctx.lineTo(boss.x - rr * 0.95, boss.y + yOff + (i - 1) * rr * 0.05);
+    ctx.stroke();
+    // 右
+    ctx.beginPath();
+    ctx.moveTo(boss.x + rr * 0.20, boss.y + yOff);
+    ctx.lineTo(boss.x + rr * 0.95, boss.y + yOff + (i - 1) * rr * 0.05);
+    ctx.stroke();
+  }
+  // HP 低い時は涙 (青く光る) を追加
+  if (boss.hp <= 2 && boss.alive) {
+    ctx.fillStyle = "rgba(120, 200, 255, 0.85)";
+    ctx.shadowColor = "#7cd0ff";
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.arc(boss.x - rr * 0.45, boss.y + rr * 0.15, 2, 0, Math.PI * 2);
+    ctx.arc(boss.x + rr * 0.45, boss.y + rr * 0.15, 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+  // フラッシュオーバーレイ (被弾時)
+  if (flashing) {
+    ctx.fillStyle = `rgba(255,255,255,${0.35 * (boss.hitFlash / 12)})`;
+    ctx.beginPath();
+    ctx.arc(boss.x, boss.y, rr, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // HP バー (ボスの上)
+  if (boss.alive && !boss.escaping) {
+    const barW = 56;
+    const barX = boss.x - barW / 2;
+    const barY = boss.y - rr - 14;
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(barX, barY, barW, 5);
+    ctx.fillStyle = "#ff5577";
+    ctx.fillRect(barX, barY, barW * (boss.hp / BOSS_HP_MAX), 5);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(255,255,255,0.6)";
+    ctx.strokeRect(barX + 0.5, barY + 0.5, barW - 1, 4);
+    // HP 数値
+    ctx.font = "bold 9px ui-monospace, Menlo, monospace";
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("HP " + boss.hp + "/" + BOSS_HP_MAX, boss.x, barY - 7);
+
+    // 残り時間バー (HPバーの下)
+    const tBarY = barY + 8;
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(barX, tBarY, barW, 3);
+    const tFrac = boss.timeLeft / BOSS_TIME_FRAMES;
+    ctx.fillStyle = tFrac < 0.3 ? "#ff8855" : "#42e2f5";
+    ctx.fillRect(barX, tBarY, barW * tFrac, 3);
+    // 残り時間 (秒) を表示
+    const secLeft = Math.max(0, Math.ceil(boss.timeLeft / 60));
+    ctx.font = "bold 8px ui-monospace, Menlo, monospace";
+    ctx.fillStyle = tFrac < 0.3 ? "#ff8855" : "#9aa0c8";
+    ctx.fillText(secLeft + "s", boss.x + barW / 2 + 12, tBarY + 1);
+  }
+  ctx.restore();
+}
+
+function drawMultiballBanner() {
+  if (multiballBanner <= 0) return;
+  const t = 180 - multiballBanner;   // 経過フレーム
+  // 入場アニメ: 0..30 で flying-in
+  const slide = Math.min(1, t / 25);
+  const alpha = multiballBanner > 30 ? 1 : (multiballBanner / 30);
+  const yPos = H / 2 - 50 + (1 - slide) * (-40);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  // 帯
+  ctx.fillStyle = "rgba(255, 85, 119, 0.85)";
+  ctx.fillRect(0, yPos - 36, W, 72);
+  ctx.strokeStyle = "#ffd166";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, yPos - 36); ctx.lineTo(W, yPos - 36);
+  ctx.moveTo(0, yPos + 36); ctx.lineTo(W, yPos + 36);
+  ctx.stroke();
+  // 文字
+  ctx.font = "bold 36px ui-monospace, Menlo, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "#fff";
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = "#fff";
+  ctx.fillText("MULTIBALL!", W / 2, yPos);
+  ctx.shadowBlur = 0;
+  ctx.font = "bold 12px ui-monospace, Menlo, monospace";
+  ctx.fillStyle = "#ffd166";
+  ctx.fillText("BOSS APPEARED — DEFEAT IT IN 30s", W / 2, yPos + 22);
+  ctx.restore();
+}
+
+function drawHUD() {
+  // 残機ロス時の赤フラッシュ
+  if (lifeLostFlash > 0) {
+    ctx.save();
+    ctx.fillStyle = "rgba(255, 60, 80, " + (lifeLostFlash / 30 * 0.35).toFixed(3) + ")";
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+    lifeLostFlash--;
+  }
+
+  ctx.save();
+  // 上段: SCORE (左) と HI (右) を LED 風に
+  ctx.fillStyle = "#9aa0c8";
+  ctx.font = "bold 10px ui-monospace, Menlo, monospace";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.fillText("SCORE", 14, 16);
+  draw7SegNumber(14, 22, 14, 22, 4, score, 6, "#ff5577", 10);
+
+  ctx.textAlign = "right";
+  ctx.fillText("HI", W - 14, 16);
+  // 右寄せで 6 桁分 (各桁 11 + gap 3 = 14, 計 6*14-3 = 81 px)
+  const hiW = 11 * 6 + 3 * 5;
+  draw7SegNumber(W - 14 - hiW, 22, 11, 17, 3, high, 6, "#ffd166", 7);
+
+  // BALL: 中央に小さくアイコン表示
+  ctx.fillStyle = "#9aa0c8";
+  ctx.textAlign = "center";
+  ctx.font = "bold 10px ui-monospace, Menlo, monospace";
+  ctx.fillText("BALL", W / 2 - 28, 16);
+  for (let i = 0; i < 3; i++) {
+    const bx = W / 2 - 8 + i * 18, by = 12;
+    if (i < lives) {
+      const g = ctx.createRadialGradient(bx - 3, by - 3, 1, bx, by, 7);
+      g.addColorStop(0, "#fff"); g.addColorStop(0.5, "#bbb"); g.addColorStop(1, "#444");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(bx, by, 7, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.strokeStyle = "rgba(255,255,255,0.25)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(bx, by, 7, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  ctx.restore();
+
+  if (gameOver) {
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.fillRect(0, H/2 - 80, W, 160);
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.font = "bold 38px ui-monospace, Menlo, monospace";
+    ctx.fillText("GAME OVER", W/2, H/2 - 10);
+    ctx.font = "14px ui-monospace, Menlo, monospace";
+    ctx.fillText("タップ または R キーでリスタート", W/2, H/2 + 26);
+    ctx.restore();
+  }
+}
+
+// ---------- メインループ ----------
+function frame() {
+  update();
+  ctx.clearRect(0, 0, W, H);
+  drawTable();
+  drawKakuhenBanner();
+  drawSlot();
+  drawSlotParticles();
+  drawSpinners();
+  drawDropTargets();
+  drawSlingshots();
+  drawSideBlocks();
+  drawBottomSlopes();
+  drawBumpers();
+  drawBoss();          // 中央上 (バンパー位置) に重ねる
+  drawFlipper(LEFT_PIVOT,  leftAngle,  +1, "#ff4d6d");
+  drawFlipper(RIGHT_PIVOT, rightAngle, -1, "#42e2f5");
+  drawDrain();
+  drawLeftLane();
+  drawPlungerLane();
+  drawRareChar();   // ボールの上に出すため最後寄りに
+  if (onPlunger) drawBall(PLUNGER_BALL_X, plungerBallY);
+  if (ball)      drawBall(ball.x, ball.y);
+  for (const eb of extraBalls) drawBall(eb.x, eb.y);
+  drawSlotMatchScreenFlash();
+  drawMultiballBanner();
+  drawScorePopups();
+  drawHUD();
+  requestAnimationFrame(frame);
+}
+
+resetAll();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
